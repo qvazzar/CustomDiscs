@@ -401,10 +401,10 @@ public class PlayerManager {
 
     private static byte[] inputStreamToPackets(AudioInputStream inputStream) throws IOException {
         int FRAME_SIZE_BYTES = 1920;
-        byte[] buffer = new byte[FRAME_SIZE_BYTES];  // Buffer to hold 960 bytes of audio data
-        int bytesRead = inputStream.read(buffer);
-        // If fewer than 960 bytes are read, pad with zeros
-        if (bytesRead == -1) return null;
+        byte[] buffer = new byte[FRAME_SIZE_BYTES];  // Buffer to hold 960 samples (1920 bytes) of audio data
+        int bytesRead = inputStream.readNBytes(buffer, 0, FRAME_SIZE_BYTES);
+        // If fewer than 1920 bytes are read (end of stream), pad with zeros
+        if (bytesRead <= 0) return null;
         if (bytesRead < FRAME_SIZE_BYTES) {
             for (int i = bytesRead; i < FRAME_SIZE_BYTES; i++) {
                 buffer[i] = 0;  // Pad with zero
