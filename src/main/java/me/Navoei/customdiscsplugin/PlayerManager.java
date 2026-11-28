@@ -1,6 +1,7 @@
 package me.Navoei.customdiscsplugin;
 
 import me.Navoei.customdiscsplugin.language.Lang;
+import me.Navoei.customdiscsplugin.utils.MusicEncoderFactory;
 import me.Navoei.customdiscsplugin.utils.PCM16Downscaler;
 
 import de.maxhenkel.voicechat.api.ServerPlayer;
@@ -287,7 +288,7 @@ public class PlayerManager {
 
     @Nullable
     private de.maxhenkel.voicechat.api.audiochannel.AudioPlayer playChannel(VoicechatServerApi api, AudioChannel audioChannel, Block block, AudioInputStream inputStream, Collection<ServerPlayer> playersInRange) throws UnsupportedAudioFileException, IOException {
-        AudioPlayer audioPlayer = api.createAudioPlayer(audioChannel, api.createEncoder(), () -> {
+        AudioPlayer audioPlayer = api.createAudioPlayer(audioChannel, MusicEncoderFactory.create(api, plugin.encoderBitrate, plugin.encoderComplexity, plugin.encoderVbr, plugin.encoderFec), () -> {
             try {
                 return readSoundFile(inputStream);
             } catch (Exception e) {
@@ -310,7 +311,7 @@ public class PlayerManager {
 
     @Nullable
     private de.maxhenkel.voicechat.api.audiochannel.AudioPlayer playChannelHorn(VoicechatServerApi api, AudioChannel audioChannel, Player hornPlayer, AudioInputStream inputStream, Collection<ServerPlayer> playersInRange) throws UnsupportedAudioFileException, IOException {
-        AudioPlayer audioPlayer = api.createAudioPlayer(audioChannel, api.createEncoder(), () -> {
+        AudioPlayer audioPlayer = api.createAudioPlayer(audioChannel, MusicEncoderFactory.create(api, plugin.encoderBitrate, plugin.encoderComplexity, plugin.encoderVbr, plugin.encoderFec), () -> {
             try {
                 return readSoundFile(inputStream);
             } catch (Exception e) {
@@ -333,7 +334,7 @@ public class PlayerManager {
 
     @Nullable
     private de.maxhenkel.voicechat.api.audiochannel.AudioPlayer playChannelHead(VoicechatServerApi api, AudioChannel audioChannel, Block block, AudioInputStream inputStream, Collection<ServerPlayer> playersInRange) throws UnsupportedAudioFileException, IOException {
-        AudioPlayer audioPlayer = api.createAudioPlayer(audioChannel, api.createEncoder(), () -> {
+        AudioPlayer audioPlayer = api.createAudioPlayer(audioChannel, MusicEncoderFactory.create(api, plugin.encoderBitrate, plugin.encoderComplexity, plugin.encoderVbr, plugin.encoderFec), () -> {
             try {
                 return readSoundFile(inputStream);
             } catch (Exception e) {

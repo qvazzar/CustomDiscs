@@ -77,6 +77,20 @@ custom-head-distance: 16
 # The max distance from which player heads can be heard in blocks.
 custom-head-max-distance: 256
 
+# [Audio Encoder Config]
+
+# Opus encoder settings used for music discs, goat horns and player heads.
+# Requires a Simple Voice Chat build with music encoder support; otherwise the default AUDIO encoder is used.
+encoder:
+  # Bitrate in bits per second from 6000 to 510000, or -1 to let the encoder choose.
+  bitrate: 128000
+  # Encoder complexity from 0 (fastest) to 10 (best quality).
+  complexity: 10
+  # Use variable bitrate.
+  vbr: true
+  # Use inband forward error correction (helps on lossy connections, costs bitrate).
+  fec: false
+
 # [Custom Model Data Config]
 
 # Enable the Custom Model Data feature.
@@ -95,4 +109,4 @@ update-checker:
   channel: release
 
 # Do not modify this value — it is used for automatic config migration.
-config-version: 3
+config-version: 4

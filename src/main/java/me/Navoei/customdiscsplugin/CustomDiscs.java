@@ -56,7 +56,18 @@ import java.util.logging.Logger;
 
 public final class CustomDiscs extends JavaPlugin {
 	static CustomDiscs instance;
-	private static final int CONFIG_VERSION = 3;
+	private static final int CONFIG_VERSION = 4;
+
+	// Defaults for the music encoder settings; the ranges match the Simple Voice Chat music encoder API.
+	private static final int DEFAULT_ENCODER_BITRATE = 128000;
+	private static final int ENCODER_BITRATE_AUTO = -1;
+	private static final int MIN_ENCODER_BITRATE = 6000;
+	private static final int MAX_ENCODER_BITRATE = 510000;
+	private static final int DEFAULT_ENCODER_COMPLEXITY = 10;
+	private static final int MIN_ENCODER_COMPLEXITY = 0;
+	private static final int MAX_ENCODER_COMPLEXITY = 10;
+	private static final boolean DEFAULT_ENCODER_VBR = true;
+	private static final boolean DEFAULT_ENCODER_FEC = false;
 
 	// For my own memo (Athar) - Implemented during development cycle where keys changed, isn't needed for now by could be in the future, so keeping it just in case.
 	// Mapping Keys/Values for when a default value need to be overridden upon update.
@@ -97,6 +108,10 @@ public final class CustomDiscs extends JavaPlugin {
     public int filenameMaximumLength;
 	public String subdirectoryDepth;
 	public String defaultHornInstrument;
+	public int encoderBitrate;
+	public int encoderComplexity;
+	public boolean encoderVbr;
+	public boolean encoderFec;
 
 	@Override
 	public void onLoad() {
@@ -257,6 +272,19 @@ public final class CustomDiscs extends JavaPlugin {
 			hornInstrumentConfig = VALID_HORN_INSTRUMENTS.get(ThreadLocalRandom.current().nextInt(VALID_HORN_INSTRUMENTS.size()));
 		}
 		defaultHornInstrument = "minecraft:" + hornInstrumentConfig;
+
+		encoderBitrate = getConfig().getInt("encoder.bitrate", DEFAULT_ENCODER_BITRATE);
+		if (encoderBitrate != ENCODER_BITRATE_AUTO && (encoderBitrate < MIN_ENCODER_BITRATE || encoderBitrate > MAX_ENCODER_BITRATE)) {
+			pluginLogger.warning("Invalid encoder.bitrate " + encoderBitrate + ", using " + DEFAULT_ENCODER_BITRATE);
+			encoderBitrate = DEFAULT_ENCODER_BITRATE;
+		}
+		encoderComplexity = getConfig().getInt("encoder.complexity", DEFAULT_ENCODER_COMPLEXITY);
+		if (encoderComplexity < MIN_ENCODER_COMPLEXITY || encoderComplexity > MAX_ENCODER_COMPLEXITY) {
+			pluginLogger.warning("Invalid encoder.complexity " + encoderComplexity + ", using " + DEFAULT_ENCODER_COMPLEXITY);
+			encoderComplexity = DEFAULT_ENCODER_COMPLEXITY;
+		}
+		encoderVbr = getConfig().getBoolean("encoder.vbr", DEFAULT_ENCODER_VBR);
+		encoderFec = getConfig().getBoolean("encoder.fec", DEFAULT_ENCODER_FEC);
 
 		if (hornCooldown <= 0) { hornCooldown = 1; }
 		if (hornMaxCooldown <= 0) { hornMaxCooldown = 1; }
