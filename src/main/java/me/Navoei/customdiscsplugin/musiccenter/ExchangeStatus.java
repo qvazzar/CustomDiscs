@@ -8,6 +8,7 @@ public enum ExchangeStatus {
     REJECTED_SLOT_OCCUPIED,
     REJECTED_BLOCKED,
     REJECTED_RETIRED,
+    REJECTED_STALE,
     DISPUTED,
     FAILED
 }

@@ -40,7 +40,6 @@ model-selector-empty: '&cБу әйбер төре өчен models.yml да мо�
 model-selector-title: '&8Custom Model Data'
 model-selector-previous: '< Алдагы'
 model-selector-next: 'Алга >'
-music-center-open: '&6Музыка үзәге'
 music-center-file-unavailable: '&c%song_name% уйнатып булмый: музыкаль файл юк яки бозылган.'
 music-center-unsupported-disc: '&c%song_name% уйнатып булмый: бу дискта уйнатырлык музыка юк.'
 music-center-vanilla-unavailable: '&c%song_name% уйнатып булмый: бу җыр сервердә мөмкин түгел.'

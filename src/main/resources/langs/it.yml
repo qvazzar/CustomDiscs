@@ -40,7 +40,6 @@ model-selector-empty: '&cNessun modello configurato in models.yml per questo tip
 model-selector-title: '&8Custom Model Data'
 model-selector-previous: '< Precedente'
 model-selector-next: 'Successivo >'
-music-center-open: '&6Centro musicale'
 music-center-file-unavailable: '&cImpossibile riprodurre %song_name%: il file musicale è mancante o danneggiato.'
 music-center-unsupported-disc: '&cImpossibile riprodurre %song_name%: questo disco non contiene musica riproducibile.'
 music-center-vanilla-unavailable: '&cImpossibile riprodurre %song_name%: questa canzone non è disponibile sul server.'

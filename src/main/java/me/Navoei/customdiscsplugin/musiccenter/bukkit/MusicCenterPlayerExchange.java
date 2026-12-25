@@ -48,6 +48,8 @@ public final class MusicCenterPlayerExchange {
     private final MusicCenterExchangeService exchange;
     private final Logger logger;
     private final Function<UUID, Player> playerLookup;
+    private static final int PLAYER_STORAGE_SLOT_COUNT = 36;
+
     private final Set<UUID> busyPlayers = ConcurrentHashMap.newKeySet();
 
     MusicCenterPlayerExchange(MusicCenterManager manager, MusicCenterExchangeService exchange, Logger logger) {
@@ -155,6 +157,39 @@ public final class MusicCenterPlayerExchange {
             return CompletableFuture.completedFuture(rejected(ExchangeStatus.REJECTED_SLOT_OCCUPIED,
                     "Player inventory is full"));
         }
+        return beginWithdrawAt(player, centerId, centerSlot, reservedSlot);
+    }
+
+    /**
+     * Moves a disc from a center slot into a specific player storage slot. Used by the virtual menu so the item
+     * never has to be placed on the player's real cursor.
+     */
+    public CompletableFuture<ExchangeResult> withdrawToSlot(Player player, UUID centerId, int centerSlot,
+                                                             int playerSlot) {
+        Objects.requireNonNull(player, "player");
+        Objects.requireNonNull(centerId, "centerId");
+        if (!manager.isAvailable()) {
+            return CompletableFuture.completedFuture(failed("Music center storage is unavailable"));
+        }
+        if (centerSlot < 0 || centerSlot >= MusicCenterRepository.SLOT_COUNT) {
+            return CompletableFuture.completedFuture(rejected(ExchangeStatus.REJECTED_INVALID, "Center slot out of range"));
+        }
+        if (playerSlot < 0 || playerSlot >= PLAYER_STORAGE_SLOT_COUNT) {
+            return CompletableFuture.completedFuture(rejected(ExchangeStatus.REJECTED_INVALID, "Player slot out of range"));
+        }
+        if (!player.isOnline()) {
+            return CompletableFuture.completedFuture(rejected(ExchangeStatus.REJECTED_NOT_FOUND, "Player is offline"));
+        }
+        ItemStack target = player.getInventory().getItem(playerSlot);
+        if (target != null && !target.getType().isAir()) {
+            return CompletableFuture.completedFuture(rejected(ExchangeStatus.REJECTED_SLOT_OCCUPIED,
+                    "Target player inventory slot is occupied"));
+        }
+        return beginWithdrawAt(player, centerId, centerSlot, playerSlot);
+    }
+
+    private CompletableFuture<ExchangeResult> beginWithdrawAt(Player player, UUID centerId, int centerSlot,
+                                                              int reservedSlot) {
         UUID playerId = player.getUniqueId();
         if (!busyPlayers.add(playerId)) {
             return CompletableFuture.completedFuture(rejected(ExchangeStatus.REJECTED_INVALID, "Exchange already in progress"));

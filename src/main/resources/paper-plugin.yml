@@ -23,6 +23,14 @@ dependencies:
       load: BEFORE
       required: false
       join-classpath: true
+    Towny:
+      load: BEFORE
+      required: false
+      join-classpath: true
+    WorldGuard:
+      load: BEFORE
+      required: false
+      join-classpath: true
 
 permissions:
   customdiscs.*:

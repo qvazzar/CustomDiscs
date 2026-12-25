@@ -40,7 +40,6 @@ model-selector-empty: '&cGeen modellen geconfigureerd in models.yml voor dit ite
 model-selector-title: '&8Custom Model Data'
 model-selector-previous: '< Vorige'
 model-selector-next: 'Volgende >'
-music-center-open: '&6Muziekcentrum'
 music-center-file-unavailable: '&cKan %song_name% niet afspelen: het muziekbestand ontbreekt of is beschadigd.'
 music-center-unsupported-disc: '&cKan %song_name% niet afspelen: deze plaat bevat geen afspeelbare muziek.'
 music-center-vanilla-unavailable: '&cKan %song_name% niet afspelen: dit nummer is niet beschikbaar op de server.'

@@ -1,7 +1,6 @@
 package me.Navoei.customdiscsplugin.integration;
 
 import me.Navoei.customdiscsplugin.CustomDiscs;
-import me.Navoei.customdiscsplugin.language.Lang;
 import me.Navoei.customdiscsplugin.musiccenter.bukkit.MusicCenterManager;
 
 import io.th0rgal.oraxen.api.OraxenBlocks;
@@ -11,9 +10,6 @@ import io.th0rgal.oraxen.api.events.noteblock.OraxenNoteBlockInteractEvent;
 import io.th0rgal.oraxen.api.events.noteblock.OraxenNoteBlockPlaceEvent;
 import io.th0rgal.oraxen.mechanics.provided.gameplay.noteblock.NoteBlockMechanic;
 import io.th0rgal.oraxen.mechanics.provided.gameplay.noteblock.directional.DirectionalBlock;
-
-import net.kyori.adventure.text.Component;
-import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 
 import org.bukkit.ExplosionResult;
 import org.bukkit.Location;
@@ -86,20 +82,17 @@ public class OraxenIntegration implements Listener {
         }
     }
 
-    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onMusicCenterInteract(OraxenNoteBlockInteractEvent event) {
         if (event.getAction() != Action.RIGHT_CLICK_BLOCK) return;
-        if (event.getHand() != EquipmentSlot.HAND) return;
         if (!isMusicCenter(event.getBlock())) return;
 
+        // MONITOR observes the final cancellation state of protection plugins before opening the menu.
         event.setCancelled(true);
-        Player player = event.getPlayer();
-        Component message = LegacyComponentSerializer.legacyAmpersand().deserialize(
-                Lang.PREFIX.forPlayer(player) + Lang.MUSIC_CENTER_OPEN.forPlayer(player));
-        player.sendMessage(message);
+        if (event.getHand() != EquipmentSlot.HAND) return;
         MusicCenterManager manager = plugin.getMusicCenterManager();
         if (manager != null) {
-            manager.onCenterInteract(event.getBlock().getLocation());
+            manager.openMenu(event.getPlayer(), event.getBlock().getLocation());
         }
     }
 

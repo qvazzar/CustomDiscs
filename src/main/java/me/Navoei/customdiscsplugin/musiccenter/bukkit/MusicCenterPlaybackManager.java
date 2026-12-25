@@ -333,7 +333,12 @@ public final class MusicCenterPlaybackManager {
                 notifier,
                 this::persistSettings,
                 logger);
+        session.setStateListener(this::onSessionStateChanged);
         return new SessionHolder(position, world, session, output);
+    }
+
+    private void onSessionStateChanged(UUID centerId) {
+        manager.onCenterPlaybackStateChanged(centerId);
     }
 
     private void persistSettings(CenterPlaybackSettings settings) {
@@ -354,6 +359,7 @@ public final class MusicCenterPlaybackManager {
                         settings.shuffle(), settings.repeatMode(), null);
             }
             library.refresh(center.id());
+            manager.onCenterPlaybackStateChanged(center.id());
             return null;
         }).whenComplete((ignored, error) -> {
             if (error != null) {

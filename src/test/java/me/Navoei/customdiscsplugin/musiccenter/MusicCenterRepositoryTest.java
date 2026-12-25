@@ -303,6 +303,127 @@ class MusicCenterRepositoryTest {
         assertEquals(CenterLoadState.READY, library.findById(centerId).orElseThrow().state());
     }
 
+    @Test
+    void moveDisc_toEmptySlot_movesDiscAndPreservesData() {
+        CenterPosition position = new CenterPosition(UUID.randomUUID(), 0, 64, 0);
+        UUID centerId = library.createNewCenter(position).center().id();
+        ExchangeResult deposited = deposit(centerId, bytes("alpha"), 5);
+        assertTrue(deposited.isSuccess());
+        UUID discId = deposited.operation().items().getFirst().itemId();
+        long version = repository.findCenterById(centerId).orElseThrow().stateVersion();
+
+        ExchangeResult moved = exchange.moveDisc(centerId, version, 5, 2);
+
+        assertTrue(moved.isSuccess(), moved.message());
+        List<DiscRecord> discs = repository.findDiscs(centerId);
+        assertEquals(1, discs.size());
+        DiscRecord disc = discs.getFirst();
+        assertEquals(discId, disc.id());
+        assertEquals(2, disc.slot());
+        assertArrayEquals(bytes("alpha"), disc.itemData());
+        CenterRecord center = repository.findCenterById(centerId).orElseThrow();
+        assertEquals(version + 1, center.stateVersion());
+        CenterSession cached = library.findById(centerId).orElseThrow();
+        assertTrue(cached.isReady());
+        assertEquals(2, cached.discs().getFirst().slot());
+    }
+
+    @Test
+    void moveDisc_twoOccupiedSlots_swapsAndKeepsSelection() {
+        CenterPosition position = new CenterPosition(UUID.randomUUID(), 0, 64, 0);
+        UUID centerId = library.createNewCenter(position).center().id();
+        ExchangeResult first = deposit(centerId, bytes("first"), 0);
+        ExchangeResult second = deposit(centerId, bytes("second"), 3);
+        assertTrue(first.isSuccess());
+        assertTrue(second.isSuccess());
+        UUID firstId = first.operation().items().getFirst().itemId();
+        UUID secondId = second.operation().items().getFirst().itemId();
+        long version = repository.findCenterById(centerId).orElseThrow().stateVersion();
+        repository.saveCenterSettings(centerId, version, true, RepeatMode.QUEUE, secondId);
+        long settingsVersion = repository.findCenterById(centerId).orElseThrow().stateVersion();
+
+        ExchangeResult moved = exchange.moveDisc(centerId, settingsVersion, 0, 3);
+
+        assertTrue(moved.isSuccess(), moved.message());
+        List<DiscRecord> discs = repository.findDiscs(centerId);
+        assertEquals(2, discs.size());
+        DiscRecord atZero = repository.findDiscAt(centerId, 0).orElseThrow();
+        DiscRecord atThree = repository.findDiscAt(centerId, 3).orElseThrow();
+        assertEquals(secondId, atZero.id());
+        assertArrayEquals(bytes("second"), atZero.itemData());
+        assertEquals(firstId, atThree.id());
+        assertArrayEquals(bytes("first"), atThree.itemData());
+        CenterRecord center = repository.findCenterById(centerId).orElseThrow();
+        assertEquals(settingsVersion + 1, center.stateVersion());
+        assertEquals(secondId, center.selectedDiscId());
+        assertTrue(center.shuffle());
+        assertEquals(RepeatMode.QUEUE, center.repeatMode());
+        assertEquals(2, discs.size());
+    }
+
+    @Test
+    void moveDisc_staleVersion_rejectedWithoutChanges() {
+        CenterPosition position = new CenterPosition(UUID.randomUUID(), 0, 64, 0);
+        UUID centerId = library.createNewCenter(position).center().id();
+        deposit(centerId, bytes("alpha"), 0);
+        long version = repository.findCenterById(centerId).orElseThrow().stateVersion();
+        ExchangeResult firstMove = exchange.moveDisc(centerId, version, 0, 1);
+        assertTrue(firstMove.isSuccess());
+        long newVersion = repository.findCenterById(centerId).orElseThrow().stateVersion();
+
+        ExchangeResult stale = exchange.moveDisc(centerId, version, 1, 2);
+
+        assertEquals(ExchangeStatus.REJECTED_STALE, stale.status());
+        assertEquals(newVersion, repository.findCenterById(centerId).orElseThrow().stateVersion());
+        assertTrue(repository.findDiscAt(centerId, 1).isPresent());
+        assertTrue(repository.findDiscAt(centerId, 2).isEmpty());
+    }
+
+    @Test
+    void moveDisc_reservedTargetSlot_rejected() {
+        CenterPosition position = new CenterPosition(UUID.randomUUID(), 0, 64, 0);
+        UUID centerId = library.createNewCenter(position).center().id();
+        deposit(centerId, bytes("alpha"), 0);
+        ExchangeResult pending = exchange.prepareDeposit(centerId, UUID.randomUUID(), 2, bytes("pending"));
+        assertTrue(pending.isSuccess());
+        long version = repository.findCenterById(centerId).orElseThrow().stateVersion();
+
+        ExchangeResult moved = exchange.moveDisc(centerId, version, 0, 2);
+
+        assertEquals(ExchangeStatus.REJECTED_SLOT_OCCUPIED, moved.status());
+        assertTrue(repository.findDiscAt(centerId, 0).isPresent());
+        assertTrue(repository.findDiscAt(centerId, 2).isEmpty());
+        assertEquals(version, repository.findCenterById(centerId).orElseThrow().stateVersion());
+    }
+
+    @Test
+    void moveDisc_sameSlot_keepsVersionAndDisc() {
+        CenterPosition position = new CenterPosition(UUID.randomUUID(), 0, 64, 0);
+        UUID centerId = library.createNewCenter(position).center().id();
+        ExchangeResult deposited = deposit(centerId, bytes("alpha"), 4);
+        assertTrue(deposited.isSuccess());
+        UUID discId = deposited.operation().items().getFirst().itemId();
+        long version = repository.findCenterById(centerId).orElseThrow().stateVersion();
+
+        ExchangeResult moved = exchange.moveDisc(centerId, version, 4, 4);
+
+        assertTrue(moved.isSuccess());
+        assertEquals(version, repository.findCenterById(centerId).orElseThrow().stateVersion());
+        assertEquals(discId, repository.findDiscAt(centerId, 4).orElseThrow().id());
+    }
+
+    @Test
+    void moveDisc_missingSource_rejected() {
+        CenterPosition position = new CenterPosition(UUID.randomUUID(), 0, 64, 0);
+        UUID centerId = library.createNewCenter(position).center().id();
+        long version = repository.findCenterById(centerId).orElseThrow().stateVersion();
+
+        ExchangeResult moved = exchange.moveDisc(centerId, version, 1, 2);
+
+        assertEquals(ExchangeStatus.REJECTED_NOT_FOUND, moved.status());
+        assertEquals(version, repository.findCenterById(centerId).orElseThrow().stateVersion());
+    }
+
     private ExchangeResult deposit(UUID centerId, byte[] data, int slot) {
         ExchangeResult prepared = exchange.prepareDeposit(centerId, UUID.randomUUID(), slot, data);
         if (!prepared.isSuccess()) {

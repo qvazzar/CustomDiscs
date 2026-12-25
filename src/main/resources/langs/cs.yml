@@ -40,7 +40,6 @@ model-selector-empty: '&cV models.yml nejsou nakonfigurované žádné modely pr
 model-selector-title: '&8Custom Model Data'
 model-selector-previous: '< Předchozí'
 model-selector-next: 'Další >'
-music-center-open: '&6Hudební centrum'
 music-center-file-unavailable: '&cNelze přehrát %song_name%: hudební soubor chybí nebo je poškozený.'
 music-center-unsupported-disc: '&cNelze přehrát %song_name%: tato deska neobsahuje přehratelnou hudbu.'
 music-center-vanilla-unavailable: '&cNelze přehrát %song_name%: tato skladba není na serveru dostupná.'

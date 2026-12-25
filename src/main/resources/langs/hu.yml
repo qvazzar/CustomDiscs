@@ -40,7 +40,6 @@ model-selector-empty: '&cNincsenek modellek konfigurálva a models.yml fájlban 
 model-selector-title: '&8Custom Model Data'
 model-selector-previous: '< Előző'
 model-selector-next: 'Következő >'
-music-center-open: '&6Zenei központ'
 music-center-file-unavailable: '&c%song_name% nem játszható le: a zenei fájl hiányzik vagy sérült.'
 music-center-unsupported-disc: '&c%song_name% nem játszható le: ez a lemez nem tartalmaz lejátszható zenét.'
 music-center-vanilla-unavailable: '&c%song_name% nem játszható le: ez a dal nem elérhető a szerveren.'

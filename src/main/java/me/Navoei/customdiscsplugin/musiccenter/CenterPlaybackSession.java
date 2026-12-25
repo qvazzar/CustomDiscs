@@ -31,6 +31,8 @@ public final class CenterPlaybackSession {
     private final CenterPlaybackNotifier notifier;
     private final Consumer<CenterPlaybackSettings> settingsListener;
     private final Logger logger;
+    private volatile Consumer<UUID> stateListener = centerId -> {
+    };
     private final MusicCenterQueue queue;
     private final Map<UUID, DiscRecord> discsById = new HashMap<>();
 
@@ -95,6 +97,13 @@ public final class CenterPlaybackSession {
         return centerId;
     }
 
+    /**
+     * Registers a listener notified on every playback or library state change of this session.
+     */
+    public void setStateListener(Consumer<UUID> stateListener) {
+        this.stateListener = Objects.requireNonNull(stateListener, "stateListener");
+    }
+
     public CenterPosition position() {
         return position;
     }
@@ -125,6 +134,7 @@ public final class CenterPlaybackSession {
             return false;
         }
         startQueueCurrentWithFallback();
+        notifyStateChanged();
         return playing;
     }
 
@@ -140,6 +150,7 @@ public final class CenterPlaybackSession {
         boolean hadPlayback = playing || activePlayback != null;
         if (hadPlayback) {
             invalidatePlayback();
+            notifyStateChanged();
         }
         return hadPlayback;
     }
@@ -160,6 +171,7 @@ public final class CenterPlaybackSession {
             return false;
         }
         startQueueCurrentWithFallback();
+        notifyStateChanged();
         return playing;
     }
 
@@ -178,6 +190,7 @@ public final class CenterPlaybackSession {
         }
         invalidatePlayback();
         startQueueCurrentWithFallback();
+        notifyStateChanged();
         return playing;
     }
 
@@ -197,6 +210,7 @@ public final class CenterPlaybackSession {
         }
         invalidatePlayback();
         startQueueCurrentWithFallback();
+        notifyStateChanged();
         return target;
     }
 
@@ -206,6 +220,7 @@ public final class CenterPlaybackSession {
         }
         queue.setShuffle(shuffle);
         notifySettingsIfChanged();
+        notifyStateChanged();
     }
 
     public void setRepeatMode(RepeatMode repeatMode) {
@@ -215,6 +230,7 @@ public final class CenterPlaybackSession {
         }
         queue.setRepeatMode(repeatMode);
         notifySettingsIfChanged();
+        notifyStateChanged();
     }
 
     /**
@@ -265,6 +281,7 @@ public final class CenterPlaybackSession {
                 startQueueCurrentWithFallback();
             }
         }
+        notifyStateChanged();
     }
 
     /**
@@ -281,6 +298,7 @@ public final class CenterPlaybackSession {
         } catch (RuntimeException e) {
             logger.log(Level.WARNING, "Music center " + centerId + " output close failed", e);
         }
+        notifyStateChanged();
     }
 
     public CenterPlaybackStatus status() {
@@ -406,6 +424,7 @@ public final class CenterPlaybackSession {
                 }
             }
         }
+        notifyStateChanged();
     }
 
     private void invalidatePlayback() {
@@ -427,6 +446,7 @@ public final class CenterPlaybackSession {
     private void finishIdle() {
         invalidatePlayback();
         notifySettingsIfChanged();
+        notifyStateChanged();
     }
 
     private CenterPlaybackSettings currentSettings() {
@@ -447,6 +467,14 @@ public final class CenterPlaybackSession {
             settingsListener.accept(settings);
         } catch (RuntimeException e) {
             logger.log(Level.WARNING, "Music center " + centerId + " settings listener failed", e);
+        }
+    }
+
+    private void notifyStateChanged() {
+        try {
+            stateListener.accept(centerId);
+        } catch (RuntimeException e) {
+            logger.log(Level.WARNING, "Music center " + centerId + " state listener failed", e);
         }
     }
 

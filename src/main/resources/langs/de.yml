@@ -40,7 +40,6 @@ model-selector-empty: '&cKeine Modelle in models.yml für diesen Gegenstandstyp 
 model-selector-title: '&8Custom Model Data'
 model-selector-previous: '< Zurück'
 model-selector-next: 'Weiter >'
-music-center-open: '&6Musikzentrum'
 music-center-file-unavailable: '&c%song_name% kann nicht abgespielt werden: Die Musikdatei fehlt oder ist beschädigt.'
 music-center-unsupported-disc: '&c%song_name% kann nicht abgespielt werden: Diese Schallplatte enthält keine abspielbare Musik.'
 music-center-vanilla-unavailable: '&c%song_name% kann nicht abgespielt werden: Dieser Song ist auf dem Server nicht verfügbar.'

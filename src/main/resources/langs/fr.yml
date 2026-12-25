@@ -40,7 +40,6 @@ model-selector-empty: '&cAucun modèle n''est configuré dans models.yml pour ce
 model-selector-title: '&8Custom Model Data'
 model-selector-previous: '< Précédent'
 model-selector-next: 'Suivant >'
-music-center-open: '&6Centre musical'
 music-center-file-unavailable: '&cImpossible de lire %song_name% : le fichier musical est manquant ou endommagé.'
 music-center-unsupported-disc: '&cImpossible de lire %song_name% : ce disque ne contient aucune musique lisible.'
 music-center-vanilla-unavailable: '&cImpossible de lire %song_name% : cette chanson n''est pas disponible sur le serveur.'

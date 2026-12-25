@@ -210,6 +210,56 @@ public final class MusicCenterRepository {
         });
     }
 
+    /**
+     * Moves or swaps two library slots in one transaction. The center version must still match the caller's
+     * snapshot and neither slot may be reserved by a prepared exchange operation.
+     */
+    public CenterRecord moveDisc(UUID centerId, long expectedVersion, int sourceSlot, int targetSlot) {
+        Objects.requireNonNull(centerId, "centerId");
+        validateSlot(sourceSlot);
+        validateSlot(targetSlot);
+        return database.inTransaction(connection -> {
+            CenterRecord center = findCenterById(connection, centerId)
+                    .orElseThrow(() -> new ExchangeRejectedException(ExchangeStatus.REJECTED_NOT_FOUND,
+                            "Center not found: " + centerId));
+            if (center.status() != CenterStatus.ACTIVE) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_CENTER_NOT_READY,
+                        "Center is not active: " + centerId);
+            }
+            if (center.stateVersion() != expectedVersion) {
+                throw new StaleStateException("Center " + centerId
+                        + " state version " + expectedVersion + " is outdated");
+            }
+            if (isSlotReserved(connection, centerId, sourceSlot, null)
+                    || isSlotReserved(connection, centerId, targetSlot, null)) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_SLOT_OCCUPIED,
+                        "Library slot is reserved by an exchange operation");
+            }
+            DiscRecord source = findDiscAt(connection, centerId, sourceSlot)
+                    .orElseThrow(() -> new ExchangeRejectedException(ExchangeStatus.REJECTED_NOT_FOUND,
+                            "Disc not found in slot " + sourceSlot));
+            if (sourceSlot == targetSlot) {
+                return center;
+            }
+            Optional<DiscRecord> target = findDiscAt(connection, centerId, targetSlot);
+            long now = System.currentTimeMillis();
+            deleteDisc(connection, source.id());
+            if (target.isPresent()) {
+                deleteDisc(connection, target.get().id());
+            }
+            insertDiscPreservingCreatedAt(connection, source.id(), centerId, targetSlot,
+                    source.itemData(), source.createdAt(), now);
+            if (target.isPresent()) {
+                DiscRecord targetDisc = target.get();
+                insertDiscPreservingCreatedAt(connection, targetDisc.id(), centerId, sourceSlot,
+                        targetDisc.itemData(), targetDisc.createdAt(), now);
+            }
+            bumpCenterVersion(connection, centerId, now);
+            return findCenterById(connection, centerId)
+                    .orElseThrow(() -> new MusicCenterStorageException("Center " + centerId + " disappeared"));
+        });
+    }
+
     public List<DiscRecord> findDiscs(UUID centerId) {
         Objects.requireNonNull(centerId, "centerId");
         return database.query(connection -> findDiscs(connection, centerId));
@@ -786,6 +836,28 @@ public final class MusicCenterRepository {
                 statement.setInt(3, slot);
             }
             statement.setBytes(4, itemData);
+            statement.executeUpdate();
+        }
+    }
+
+    private static void deleteDisc(Connection connection, UUID discId) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("DELETE FROM music_discs WHERE id = ?")) {
+            statement.setString(1, discId.toString());
+            statement.executeUpdate();
+        }
+    }
+
+    private static void insertDiscPreservingCreatedAt(Connection connection, UUID discId, UUID centerId, int slot,
+                                                      byte[] data, long createdAt, long updatedAt) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+                INSERT INTO music_discs (id, center_id, slot, item_data, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)""")) {
+            statement.setString(1, discId.toString());
+            statement.setString(2, centerId.toString());
+            statement.setInt(3, slot);
+            statement.setBytes(4, data);
+            statement.setLong(5, createdAt);
+            statement.setLong(6, updatedAt);
             statement.executeUpdate();
         }
     }

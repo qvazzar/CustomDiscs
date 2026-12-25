@@ -40,7 +40,6 @@ model-selector-empty: '&c이 아이템 유형에 대해 models.yml에 구성된 
 model-selector-title: '&8Custom Model Data'
 model-selector-previous: '< 이전'
 model-selector-next: '다음 >'
-music-center-open: '&6음악 센터'
 music-center-file-unavailable: '&c%song_name%을(를) 재생할 수 없습니다: 음악 파일이 없거나 손상되었습니다.'
 music-center-unsupported-disc: '&c%song_name%을(를) 재생할 수 없습니다: 이 디스크에는 재생할 수 있는 음악이 없습니다.'
 music-center-vanilla-unavailable: '&c%song_name%을(를) 재생할 수 없습니다: 이 곡은 서버에서 사용할 수 없습니다.'

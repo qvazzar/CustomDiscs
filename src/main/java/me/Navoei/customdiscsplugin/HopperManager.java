@@ -1,5 +1,6 @@
 package me.Navoei.customdiscsplugin;
 
+import me.Navoei.customdiscsplugin.musiccenter.bukkit.MusicCenterManager;
 import me.Navoei.customdiscsplugin.utils.ServerVersionChecker;
 import me.Navoei.customdiscsplugin.utils.TypeChecker;
 
@@ -9,6 +10,7 @@ import io.papermc.paper.datacomponent.item.TooltipDisplay;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 
+import org.bukkit.Location;
 import org.bukkit.block.BlockState;
 import org.bukkit.block.Jukebox;
 import org.bukkit.entity.minecart.HopperMinecart;
@@ -36,6 +38,26 @@ public class HopperManager implements Listener {
     CustomDiscs plugin = CustomDiscs.getInstance();
     PlayerManager playerManager = PlayerManager.instance();
     private final Logger pluginLogger = plugin.getLogger();
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onMusicCenterInventoryMove(InventoryMoveItemEvent event) {
+        MusicCenterManager manager = plugin.getMusicCenterManager();
+        if (manager == null) {
+            return;
+        }
+        if (isMusicCenterInventory(manager, event.getSource())
+                || isMusicCenterInventory(manager, event.getDestination())) {
+            event.setCancelled(true);
+        }
+    }
+
+    private boolean isMusicCenterInventory(MusicCenterManager manager, Inventory inventory) {
+        if (inventory == null) {
+            return false;
+        }
+        Location location = inventory.getLocation();
+        return location != null && manager.isMusicCenterLocation(location);
+    }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onJukeboxInsertFromHopper(InventoryMoveItemEvent event) {

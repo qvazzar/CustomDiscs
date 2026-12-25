@@ -101,6 +101,28 @@ public final class MusicCenterExchangeService {
         }
     }
 
+    public ExchangeResult moveDisc(UUID centerId, long expectedVersion, int sourceSlot, int targetSlot) {
+        Objects.requireNonNull(centerId, "centerId");
+        if (!library.isMutable(centerId)) {
+            return new ExchangeResult(ExchangeStatus.REJECTED_CENTER_NOT_READY, null,
+                    "Music center is not ready: " + centerId);
+        }
+        try {
+            repository.moveDisc(centerId, expectedVersion, sourceSlot, targetSlot);
+            library.refresh(centerId);
+            notifyLibraryChanged(centerId);
+            return new ExchangeResult(ExchangeStatus.OK, null, null);
+        } catch (StaleStateException e) {
+            return new ExchangeResult(ExchangeStatus.REJECTED_STALE, null, e.getMessage());
+        } catch (ExchangeRejectedException e) {
+            return new ExchangeResult(e.status(), null, e.getMessage());
+        } catch (RuntimeException e) {
+            logger.log(Level.SEVERE, "Failed to move music center disc center=" + centerId
+                    + " source=" + sourceSlot + " target=" + targetSlot, e);
+            return new ExchangeResult(ExchangeStatus.FAILED, null, e.getMessage());
+        }
+    }
+
     public ExchangeResult beginWithdraw(UUID centerId, UUID playerId, int slot) {
         if (!library.isMutable(centerId)) {
             return new ExchangeResult(ExchangeStatus.REJECTED_CENTER_NOT_READY, null,

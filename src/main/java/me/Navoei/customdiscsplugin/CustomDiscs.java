@@ -8,6 +8,7 @@ import me.Navoei.customdiscsplugin.event.HornPlay;
 import me.Navoei.customdiscsplugin.integration.OraxenIntegration;
 import me.Navoei.customdiscsplugin.language.Lang;
 import me.Navoei.customdiscsplugin.musiccenter.bukkit.MusicCenterManager;
+import me.Navoei.customdiscsplugin.musiccenter.bukkit.MusicCenterMenuListener;
 import me.Navoei.customdiscsplugin.utils.ServerVersionChecker;
 import me.Navoei.customdiscsplugin.utils.UpdateChecker;
 
@@ -368,6 +369,11 @@ public final class CustomDiscs extends JavaPlugin {
 
 		registerOraxenIntegration();
 
+		if (musicCenterManager != null && musicCenterManager.menuManager() != null) {
+			getServer().getPluginManager().registerEvents(
+					new MusicCenterMenuListener(musicCenterManager.menuManager()), this);
+		}
+
 		getServer().getPluginManager().registerEvents(new Listener() {
 			@EventHandler
 			public void onJoin(PlayerJoinEvent event) {
@@ -414,6 +420,9 @@ public final class CustomDiscs extends JavaPlugin {
 	 * Called by the reload subcommand.
 	 */
 	public void reloadPlugin() {
+		if (musicCenterManager != null) {
+			musicCenterManager.closeMenus();
+		}
 		reloadConfig();
 		loadConfigValues();
 		if (isCustomModelDataEnable()) {

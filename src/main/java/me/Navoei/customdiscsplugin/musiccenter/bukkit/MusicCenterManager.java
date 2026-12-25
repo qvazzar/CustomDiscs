@@ -1,6 +1,8 @@
 package me.Navoei.customdiscsplugin.musiccenter.bukkit;
 
 import me.Navoei.customdiscsplugin.CustomDiscs;
+import me.Navoei.customdiscsplugin.integration.MusicCenterAccessService;
+import me.Navoei.customdiscsplugin.language.Lang;
 import me.Navoei.customdiscsplugin.musiccenter.CenterLoadState;
 import me.Navoei.customdiscsplugin.musiccenter.CenterPosition;
 import me.Navoei.customdiscsplugin.musiccenter.CenterRecord;
@@ -22,7 +24,11 @@ import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.entity.Item;
+import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
+
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 
 import java.io.File;
 import java.nio.file.Path;
@@ -72,6 +78,8 @@ public final class MusicCenterManager {
     private MusicCenterExchangeService exchangeService;
     private MusicCenterPlayerExchange playerExchange;
     private MusicCenterPlaybackManager playbackManager;
+    private MusicCenterMenuManager menuManager;
+    private MusicCenterAccessService accessService;
 
     public MusicCenterManager(CustomDiscs plugin, Logger logger) {
         this.plugin = Objects.requireNonNull(plugin, "plugin");
@@ -95,6 +103,8 @@ public final class MusicCenterManager {
                 playbackManager = new MusicCenterPlaybackManager(plugin, this, library, repository, logger);
                 exchangeService = new MusicCenterExchangeService(repository, library, logger, this::notifyLibraryChanged);
                 playerExchange = new MusicCenterPlayerExchange(this, exchangeService, logger);
+                accessService = MusicCenterAccessService.create(plugin, logger);
+                menuManager = new MusicCenterMenuManager(plugin, this, logger);
                 List<JournalEntry> recovered = exchangeService.recoverInterruptedOperations();
                 if (!recovered.isEmpty()) {
                     logger.warning("Recovered " + recovered.size()
@@ -139,10 +149,48 @@ public final class MusicCenterManager {
         return playbackManager;
     }
 
+    public MusicCenterAccessService accessService() {
+        return accessService;
+    }
+
+    public boolean isMusicCenterLocation(Location location) {
+        if (!isAvailable() || blockMatcher == null || location == null || location.getWorld() == null) {
+            return false;
+        }
+        try {
+            return blockMatcher.isMusicCenter(location);
+        } catch (RuntimeException e) {
+            logger.log(Level.FINE, "Could not check music center block at " + formatLocation(location), e);
+            return false;
+        }
+    }
+
+    public MusicCenterMenuManager menuManager() {
+        return menuManager;
+    }
+
+    public void closeMenus() {
+        MusicCenterMenuManager menus = menuManager;
+        if (menus != null) {
+            menus.closeAll();
+        }
+    }
+
+    public void onCenterPlaybackStateChanged(UUID centerId) {
+        MusicCenterMenuManager menus = menuManager;
+        if (menus != null) {
+            menus.onCenterStateChanged(centerId);
+        }
+    }
+
     private void notifyLibraryChanged(UUID centerId) {
         MusicCenterPlaybackManager playback = playbackManager;
         if (playback != null) {
             playback.onLibraryChanged(centerId);
+        }
+        MusicCenterMenuManager menus = menuManager;
+        if (menus != null) {
+            menus.onCenterStateChanged(centerId);
         }
     }
 
@@ -294,6 +342,10 @@ public final class MusicCenterManager {
                 return;
             }
             acceptingTasks = false;
+            if (menuManager != null) {
+                menuManager.closeAll();
+                menuManager = null;
+            }
             if (playbackManager != null) {
                 playbackManager.shutdown();
                 playbackManager = null;
@@ -369,28 +421,113 @@ public final class MusicCenterManager {
         scheduleInstanceLoad(position, instanceId, copy, true, null);
     }
 
-    public void onCenterInteract(Location location) {
-        if (!isAvailable() || location.getWorld() == null || blockMatcher == null) {
+    public void openMenu(Player player, Location location) {
+        if (player == null || location == null || location.getWorld() == null) {
+            return;
+        }
+        if (!isAvailable() || blockMatcher == null) {
+            sendMenuMessage(player, Lang.MUSIC_CENTER_NOT_READY);
             return;
         }
         Location copy = location.clone();
-        CenterPosition position = positionOf(copy);
-        Block block = copy.getBlock();
-        UUID instanceId = blockMarker.read(block).orElseGet(() -> {
-            UUID id = UUID.randomUUID();
-            blockMarker.write(block, id);
-            return id;
-        });
-        CenterSession existing = library.findById(instanceId).orElse(null);
-        if (existing != null && existing.isReady() && existing.position().equals(position)) {
+        if (!blockMatcher.isMusicCenter(copy)) {
             return;
         }
-        scheduleInstanceLoad(position, instanceId, copy, true, null);
+        CenterPosition position = positionOf(copy);
+        CenterSession existing = library.findByPosition(position).orElse(null);
+        UUID existingId = existing != null && existing.isReady() && existing.center() != null
+                ? existing.center().id() : null;
+        if (existingId != null && existing.center().status() == CenterStatus.ACTIVE
+                && blockMarker.read(copy.getBlock()).filter(existingId::equals).isPresent()) {
+            openMenuNow(player, existingId, copy);
+            return;
+        }
+        loadCenterAsync(position).whenComplete((loaded, error) -> {
+            if (error != null || loaded == null || !loaded.isReady() || loaded.center() == null
+                    || loaded.center().status() != CenterStatus.ACTIVE) {
+                scheduleMenuMessage(player, copy, Lang.MUSIC_CENTER_NOT_READY);
+                return;
+            }
+            UUID centerId = loaded.center().id();
+            if (!scheduleOnGameThread(copy, "open music center menu " + centerId, () -> {
+                if (!player.isOnline()) {
+                    return;
+                }
+                if (!isCenterInstanceIntact(centerId)) {
+                    sendMenuMessage(player, Lang.MUSIC_CENTER_NOT_READY);
+                    return;
+                }
+                if (!hasMenuAccess(player, copy)) {
+                    return;
+                }
+                MusicCenterMenuManager menus = menuManager;
+                if (menus != null) {
+                    menus.open(player, centerId);
+                }
+            })) {
+                logger.warning("Failed to schedule music center menu open for center " + centerId);
+            }
+        });
+    }
+
+    private void openMenuNow(Player player, UUID centerId, Location location) {
+        if (!player.isOnline() || !isCenterInstanceIntact(centerId)) {
+            sendMenuMessage(player, Lang.MUSIC_CENTER_NOT_READY);
+            return;
+        }
+        if (!hasMenuAccess(player, location)) {
+            return;
+        }
+        MusicCenterMenuManager menus = menuManager;
+        if (menus != null) {
+            menus.open(player, centerId);
+        }
+    }
+
+    private boolean hasMenuAccess(Player player, Location location) {
+        MusicCenterAccessService access = accessService;
+        if (access == null) {
+            sendMenuMessage(player, Lang.MUSIC_CENTER_ACCESS_DENIED);
+            return false;
+        }
+        MusicCenterAccessService.Decision decision = access.check(player, location);
+        if (!decision.allowed()) {
+            if (CustomDiscs.isDebugMode()) {
+                logger.info("Music center access denied player=" + player.getUniqueId()
+                        + " world=" + (location.getWorld() == null ? "none" : location.getWorld().getName())
+                        + " x=" + location.getBlockX() + " y=" + location.getBlockY()
+                        + " z=" + location.getBlockZ()
+                        + " denied=" + String.join(",", decision.deniedProviders())
+                        + " failed=" + String.join(",", decision.failedProviders()));
+            }
+            sendMenuMessage(player, Lang.MUSIC_CENTER_ACCESS_DENIED);
+            return false;
+        }
+        return true;
+    }
+
+    private void scheduleMenuMessage(Player player, Location location, Lang key) {
+        if (!scheduleOnGameThread(location, "send music center menu message", () -> {
+            if (player.isOnline()) {
+                sendMenuMessage(player, key);
+            }
+        })) {
+            logger.fine("Failed to schedule music center menu message for player " + player.getUniqueId());
+        }
+    }
+
+    private void sendMenuMessage(Player player, Lang lang) {
+        Component message = LegacyComponentSerializer.legacyAmpersand()
+                .deserialize(Lang.PREFIX.forPlayer(player) + lang.forPlayer(player));
+        player.sendMessage(message);
     }
 
     public void onCenterBroken(Location location, UUID instanceId, UUID playerId) {
         if (!isAvailable() || location.getWorld() == null || instanceId == null) {
             return;
+        }
+        if (menuManager != null) {
+            menuManager.closeCenter(instanceId);
         }
         if (playbackManager != null) {
             playbackManager.unloadCenter(instanceId);
@@ -459,6 +596,9 @@ public final class MusicCenterManager {
         for (CenterSession session : sessions) {
             CenterPosition position = session.position();
             UUID centerId = session.center() == null ? null : session.center().id();
+            if (centerId != null && menuManager != null) {
+                menuManager.closeCenter(centerId);
+            }
             if (centerId != null && playbackManager != null) {
                 playbackManager.unloadCenter(centerId);
             }
@@ -534,6 +674,9 @@ public final class MusicCenterManager {
         Location currentLocation = new Location(world, position.x(), position.y(), position.z());
         if (!blockMatcher.isMusicCenter(currentLocation)) {
             UUID centerId = instanceId;
+            if (menuManager != null) {
+                menuManager.closeCenter(centerId);
+            }
             if (playbackManager != null) {
                 playbackManager.unloadCenter(centerId);
             }
@@ -590,6 +733,9 @@ public final class MusicCenterManager {
                 blockMarker.clear(location.getBlock(), record.id());
             }
             UUID centerId = record.id();
+            if (menuManager != null) {
+                menuManager.closeCenter(centerId);
+            }
             if (playbackManager != null) {
                 playbackManager.unloadCenter(centerId);
             }
