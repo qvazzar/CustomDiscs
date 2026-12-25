@@ -2,6 +2,7 @@ package me.Navoei.customdiscsplugin.integration;
 
 import me.Navoei.customdiscsplugin.CustomDiscs;
 import me.Navoei.customdiscsplugin.language.Lang;
+import me.Navoei.customdiscsplugin.musiccenter.bukkit.MusicCenterManager;
 
 import io.th0rgal.oraxen.api.OraxenBlocks;
 import io.th0rgal.oraxen.api.OraxenItems;
@@ -14,6 +15,7 @@ import io.th0rgal.oraxen.mechanics.provided.gameplay.noteblock.directional.Direc
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 
+import org.bukkit.ExplosionResult;
 import org.bukkit.Location;
 import org.bukkit.block.Block;
 import org.bukkit.entity.Player;
@@ -21,8 +23,20 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.Action;
+import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockExplodeEvent;
+import org.bukkit.event.block.BlockPistonExtendEvent;
+import org.bukkit.event.block.BlockPistonRetractEvent;
+import org.bukkit.event.entity.EntityExplodeEvent;
+import org.bukkit.event.world.ChunkLoadEvent;
+import org.bukkit.event.world.ChunkUnloadEvent;
 import org.bukkit.inventory.EquipmentSlot;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Logger;
 
 /**
@@ -36,6 +50,7 @@ public class OraxenIntegration implements Listener {
 
     private final CustomDiscs plugin;
     private final Logger pluginLogger;
+    private final Map<Object, List<ExplosionCandidate>> explosionCenters = new ConcurrentHashMap<>();
 
     public OraxenIntegration(CustomDiscs plugin) {
         this.plugin = plugin;
@@ -53,11 +68,22 @@ public class OraxenIntegration implements Listener {
         }
     }
 
+    public boolean isMusicCenterLocation(Location location) {
+        if (location == null || location.getWorld() == null) {
+            return false;
+        }
+        return isMusicCenter(location.getBlock());
+    }
+
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onMusicCenterPlace(OraxenNoteBlockPlaceEvent event) {
         if (!isMusicCenter(event.getBlock())) return;
         pluginLogger.fine("Music center placed at " + formatLocation(event.getBlock().getLocation())
                 + " by " + event.getPlayer().getName());
+        MusicCenterManager manager = plugin.getMusicCenterManager();
+        if (manager != null) {
+            manager.onCenterPlaced(event.getBlock().getLocation());
+        }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -71,13 +97,130 @@ public class OraxenIntegration implements Listener {
         Component message = LegacyComponentSerializer.legacyAmpersand().deserialize(
                 Lang.PREFIX.forPlayer(player) + Lang.MUSIC_CENTER_OPEN.forPlayer(player));
         player.sendMessage(message);
+        MusicCenterManager manager = plugin.getMusicCenterManager();
+        if (manager != null) {
+            manager.onCenterInteract(event.getBlock().getLocation());
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onMusicCenterBreak(OraxenNoteBlockBreakEvent event) {
         if (!isMusicCenter(event.getBlock())) return;
-        pluginLogger.fine("Music center break event at " + formatLocation(event.getBlock().getLocation())
+        Location location = event.getBlock().getLocation();
+        pluginLogger.fine("Music center break event at " + formatLocation(location)
                 + " by " + event.getPlayer().getName());
+        MusicCenterManager manager = plugin.getMusicCenterManager();
+        if (manager != null) {
+            manager.captureBreakCandidate(event.getBlock(), event.getPlayer().getUniqueId());
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onBlockBreakFinal(BlockBreakEvent event) {
+        MusicCenterManager manager = plugin.getMusicCenterManager();
+        if (manager != null) {
+            manager.resolveBreakCandidate(event.getBlock(), event.isCancelled());
+        }
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onEntityExplosionSnapshot(EntityExplodeEvent event) {
+        snapshotExplosion(event, event.blockList());
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onBlockExplosionSnapshot(BlockExplodeEvent event) {
+        snapshotExplosion(event, event.blockList());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onEntityExplosionProcess(EntityExplodeEvent event) {
+        processExplosion(event, event.getExplosionResult(), event.isCancelled());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onBlockExplosionProcess(BlockExplodeEvent event) {
+        processExplosion(event, event.getExplosionResult(), event.isCancelled());
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onPistonExtend(BlockPistonExtendEvent event) {
+        if (containsMusicCenter(event.getBlocks())) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onPistonRetract(BlockPistonRetractEvent event) {
+        if (containsMusicCenter(event.getBlocks())) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onChunkLoad(ChunkLoadEvent event) {
+        MusicCenterManager manager = plugin.getMusicCenterManager();
+        if (manager != null) {
+            manager.onChunkLoad(event.getChunk());
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onChunkUnload(ChunkUnloadEvent event) {
+        MusicCenterManager manager = plugin.getMusicCenterManager();
+        if (manager != null) {
+            manager.onChunkUnload(event.getChunk());
+        }
+    }
+
+    private void snapshotExplosion(Object eventKey, List<Block> blocks) {
+        MusicCenterManager manager = plugin.getMusicCenterManager();
+        if (manager == null) {
+            return;
+        }
+        List<ExplosionCandidate> centers = new ArrayList<>();
+        for (Block block : blocks) {
+            if (!isMusicCenter(block)) {
+                continue;
+            }
+            manager.readCenterInstance(block).ifPresent(instanceId ->
+                    centers.add(new ExplosionCandidate(block.getLocation().clone(), instanceId)));
+        }
+        if (!centers.isEmpty()) {
+            explosionCenters.put(eventKey, centers);
+        }
+    }
+
+    private void processExplosion(Object eventKey, ExplosionResult result, boolean cancelled) {
+        List<ExplosionCandidate> centers = explosionCenters.remove(eventKey);
+        if (centers == null || cancelled) {
+            return;
+        }
+        if (result != ExplosionResult.DESTROY && result != ExplosionResult.DESTROY_WITH_DECAY) {
+            return;
+        }
+        MusicCenterManager manager = plugin.getMusicCenterManager();
+        if (manager == null) {
+            return;
+        }
+        for (ExplosionCandidate candidate : centers) {
+            Location location = candidate.location();
+            // Oraxen removes and drops the block at HIGHEST before MONITOR. If the block is still a music center, it
+            // was protected (for example blast resistant) or the explosion did not destroy it.
+            if (isMusicCenter(location.getBlock())) {
+                continue;
+            }
+            manager.onCenterExplosionDestroyed(location, candidate.instanceId());
+        }
+    }
+
+    private boolean containsMusicCenter(List<Block> blocks) {
+        for (Block block : blocks) {
+            if (isMusicCenter(block)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean isMusicCenter(Block block) {
@@ -97,5 +240,8 @@ public class OraxenIntegration implements Listener {
     private String formatLocation(Location location) {
         return location.getWorld().getName() + " " + location.getBlockX() + " "
                 + location.getBlockY() + " " + location.getBlockZ();
+    }
+
+    private record ExplosionCandidate(Location location, UUID instanceId) {
     }
 }

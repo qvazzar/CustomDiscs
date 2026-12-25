@@ -44,6 +44,24 @@ dependencies {
 
     compileOnly "com.github.retrooper:packetevents-spigot:2.12.1"
     compileOnly "io.th0rgal:oraxen:${oraxen_version}"
+
+    testImplementation "org.junit.jupiter:junit-jupiter:${junit_version}"
+    testRuntimeOnly "org.junit.platform:junit-platform-launcher"
+    testImplementation "org.mockbukkit.mockbukkit:mockbukkit-v1.21:${mockbukkit_version}"
+    testImplementation "io.papermc.paper:paper-api:${bukkit_version}"
+    testImplementation "org.mockito:mockito-core:${mockito_version}"
+    testImplementation "org.xerial:sqlite-jdbc:${sqlite_version}"
+}
+
+test {
+    useJUnitPlatform()
+}
+
+// MockBukkit v1.21 is built against the Paper 1.21.11 API even when the plugin compiles against a newer API.
+configurations.matching { it.name.startsWith("test") }.configureEach {
+    resolutionStrategy {
+        force "io.papermc.paper:paper-api:1.21.11-R0.1-SNAPSHOT"
+    }
 }
 
 repositories {

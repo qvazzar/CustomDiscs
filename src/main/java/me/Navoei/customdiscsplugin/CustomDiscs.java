@@ -7,6 +7,7 @@ import me.Navoei.customdiscsplugin.event.HeadPlay;
 import me.Navoei.customdiscsplugin.event.HornPlay;
 import me.Navoei.customdiscsplugin.integration.OraxenIntegration;
 import me.Navoei.customdiscsplugin.language.Lang;
+import me.Navoei.customdiscsplugin.musiccenter.bukkit.MusicCenterManager;
 import me.Navoei.customdiscsplugin.utils.ServerVersionChecker;
 import me.Navoei.customdiscsplugin.utils.UpdateChecker;
 
@@ -86,6 +87,8 @@ public final class CustomDiscs extends JavaPlugin {
 	private UpdateChecker updateChecker;
 	@Nullable
 	private Listener oraxenIntegration;
+	@Nullable
+	private MusicCenterManager musicCenterManager;
 	private Logger pluginLogger;
     private static boolean debugMode = false;
     private static Component[] helpMessage;
@@ -142,6 +145,9 @@ public final class CustomDiscs extends JavaPlugin {
 		migrateConfig();
 		loadLangs();
 		loadConfigValues();
+
+		musicCenterManager = new MusicCenterManager(this, pluginLogger);
+		musicCenterManager.initialize();
 
 		if (!new File(getDataFolder(), "models.yml").exists()) {
 			saveResource("models.yml", false);
@@ -208,6 +214,9 @@ public final class CustomDiscs extends JavaPlugin {
 		}
 
 		registerListeners();
+		if (musicCenterManager != null) {
+			musicCenterManager.verifyAllActiveCenters();
+		}
 
 		PacketEvents.getAPI().getEventManager().registerListener(new PacketListenerAbstract(PacketListenerPriority.NORMAL) {
 			@Override
@@ -390,6 +399,9 @@ public final class CustomDiscs extends JavaPlugin {
 				integration.logStatus();
 				oraxenIntegration = integration;
 			}
+			if (oraxenIntegration instanceof OraxenIntegration integration && musicCenterManager != null) {
+				musicCenterManager.setBlockMatcher(integration::isMusicCenterLocation);
+			}
 			getServer().getPluginManager().registerEvents(oraxenIntegration, this);
 		} catch (LinkageError | RuntimeException e) {
 			pluginLogger.warning("Failed to enable Oraxen music center integration: " + e.getMessage());
@@ -414,6 +426,9 @@ public final class CustomDiscs extends JavaPlugin {
 
 	@Override
 	public void onDisable() {
+		if (musicCenterManager != null) {
+			musicCenterManager.shutdown();
+		}
 		CommandAPI.onDisable();
 		PacketEvents.getAPI().terminate();
 		if (updateChecker != null) {
@@ -427,6 +442,11 @@ public final class CustomDiscs extends JavaPlugin {
 	
 	public static CustomDiscs getInstance() {
 		return instance;
+	}
+
+	@Nullable
+	public MusicCenterManager getMusicCenterManager() {
+		return musicCenterManager;
 	}
         
 	/**
