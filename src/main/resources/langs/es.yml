@@ -40,3 +40,4 @@ model-selector-empty: '&cNo hay modelos configurados en models.yml para este tip
 model-selector-title: '&8Custom Model Data'
 model-selector-previous: '< Anterior'
 model-selector-next: 'Siguiente >'
+music-center-open: '&6Centro de música'

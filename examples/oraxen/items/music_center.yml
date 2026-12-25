@@ -1,0 +1,21 @@
+# Example Oraxen item definition for the CustomDiscs music center.
+# This file is a template and is not installed automatically.
+# Copy it to plugins/Oraxen/items/music_center.yml and reload Oraxen or restart the server.
+# Give the item with: /oraxen give <player> music_center
+music_center:
+  name: "<gold>Music Center"
+  material: PAPER
+  pack:
+    generate_model: false
+    model: minecraft:block/jukebox
+  mechanics:
+    block:
+      type: FULL
+      custom_variation: 15
+      model: minecraft:block/jukebox
+      breaking:
+        - else:
+          hardness: 1
+          drops:
+            - item: music_center
+              probability: 1.0

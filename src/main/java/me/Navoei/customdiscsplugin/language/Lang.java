@@ -49,7 +49,8 @@ public enum Lang {
     MODEL_SELECTOR_EMPTY("model-selector-empty", "&cNo models are configured in models.yml for this item type."),
     MODEL_SELECTOR_TITLE("model-selector-title", "&8Custom Model Data"),
     MODEL_SELECTOR_PREVIOUS("model-selector-previous", "< Previous"),
-    MODEL_SELECTOR_NEXT("model-selector-next", "Next >");
+    MODEL_SELECTOR_NEXT("model-selector-next", "Next >"),
+    MUSIC_CENTER_OPEN("music-center-open", "&6Music center");
 
     private final String path;
     private final String def;

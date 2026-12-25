@@ -40,3 +40,4 @@ model-selector-empty: '&c在 models.yml 中没有为此物品类型配置任何�
 model-selector-title: '&8Custom Model Data'
 model-selector-previous: '< 上一页'
 model-selector-next: '下一页 >'
+music-center-open: '&6音乐中心'

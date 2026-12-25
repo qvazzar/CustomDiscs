@@ -43,6 +43,7 @@ dependencies {
     shadow "dev.jorel:commandapi-paper-shade:${command_api_version}"
 
     compileOnly "com.github.retrooper:packetevents-spigot:2.12.1"
+    compileOnly "io.th0rgal:oraxen:${oraxen_version}"
 }
 
 repositories {
@@ -57,6 +58,7 @@ repositories {
         url = uri("https://repo.papermc.io/repository/maven-public/")
     }
     maven { url = "https://repo.codemc.org/repository/maven-public/" }
+    maven { url = "https://repo.oraxen.com/releases" }
 
     mavenLocal()
 }

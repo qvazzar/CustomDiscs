@@ -5,6 +5,7 @@ import me.Navoei.customdiscsplugin.event.JukeBox;
 import me.Navoei.customdiscsplugin.event.ModelSelector;
 import me.Navoei.customdiscsplugin.event.HeadPlay;
 import me.Navoei.customdiscsplugin.event.HornPlay;
+import me.Navoei.customdiscsplugin.integration.OraxenIntegration;
 import me.Navoei.customdiscsplugin.language.Lang;
 import me.Navoei.customdiscsplugin.utils.ServerVersionChecker;
 import me.Navoei.customdiscsplugin.utils.UpdateChecker;
@@ -83,6 +84,8 @@ public final class CustomDiscs extends JavaPlugin {
 	private VoicePlugin voicechatPlugin;
 	@Nullable
 	private UpdateChecker updateChecker;
+	@Nullable
+	private Listener oraxenIntegration;
 	private Logger pluginLogger;
     private static boolean debugMode = false;
     private static Component[] helpMessage;
@@ -354,6 +357,8 @@ public final class CustomDiscs extends JavaPlugin {
 			getServer().getPluginManager().registerEvents(new ModelSelector(this), this);
 		}
 
+		registerOraxenIntegration();
+
 		getServer().getPluginManager().registerEvents(new Listener() {
 			@EventHandler
 			public void onJoin(PlayerJoinEvent event) {
@@ -370,6 +375,26 @@ public final class CustomDiscs extends JavaPlugin {
 				player.sendMessage(linkUpdateMessage);
 			}
 		}, this);
+	}
+
+	private void registerOraxenIntegration() {
+		if (!getServer().getPluginManager().isPluginEnabled("Oraxen")) {
+			if (oraxenIntegration == null) {
+				pluginLogger.info("Oraxen is not installed; music center integration disabled");
+			}
+			return;
+		}
+		try {
+			if (oraxenIntegration == null) {
+				OraxenIntegration integration = new OraxenIntegration(this);
+				integration.logStatus();
+				oraxenIntegration = integration;
+			}
+			getServer().getPluginManager().registerEvents(oraxenIntegration, this);
+		} catch (LinkageError | RuntimeException e) {
+			pluginLogger.warning("Failed to enable Oraxen music center integration: " + e.getMessage());
+			oraxenIntegration = null;
+		}
 	}
 
 	/**
