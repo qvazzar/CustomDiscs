@@ -581,6 +581,38 @@ class MusicCenterQueueTest {
         assertEquals(Optional.of(expectedNext), queue.skipToNext());
     }
 
+    @Test
+    void rebindSlots_shiftedDiscThenAddAtOldSlot_allowed() {
+        MusicCenterQueue queue = new MusicCenterQueue(List.of(disc(id(1), 0, "a")),
+                RepeatMode.OFF, false, new Random(1));
+        assertEquals(Optional.of(id(1)), queue.start());
+
+        queue.rebindSlots(List.of(disc(id(1), 1, "a"), disc(id(2), 0, "b")));
+        queue.addDisc(disc(id(2), 0, "b"));
+
+        assertEquals(List.of(id(2), id(1)), queue.orderedIds());
+        assertEquals(Optional.of(id(1)), queue.current());
+    }
+
+    @Test
+    void rebindSlots_simultaneousShiftAndAdd_keepsCurrentAndHistory() {
+        MusicCenterQueue queue = new MusicCenterQueue(
+                List.of(disc(id(1), 0, "a"), disc(id(2), 2, "b")),
+                RepeatMode.QUEUE, false, new Random(1));
+        assertEquals(Optional.of(id(1)), queue.start());
+        assertEquals(Optional.of(id(2)), queue.skipToNext());
+
+        queue.rebindSlots(List.of(
+                disc(id(3), 0, "c"),
+                disc(id(1), 1, "a"),
+                disc(id(2), 2, "b")));
+        queue.addDisc(disc(id(3), 0, "c"));
+
+        assertEquals(List.of(id(3), id(1), id(2)), queue.orderedIds());
+        assertEquals(Optional.of(id(2)), queue.current());
+        assertEquals(Optional.of(id(1)), queue.previous());
+    }
+
     private static List<UUID> playSequence(MusicCenterQueue queue, int length) {
         List<UUID> sequence = new ArrayList<>();
         sequence.add(queue.start().orElseThrow());

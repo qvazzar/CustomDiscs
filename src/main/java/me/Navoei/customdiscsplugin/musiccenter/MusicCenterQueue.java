@@ -4,9 +4,11 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Random;
@@ -115,6 +117,30 @@ public final class MusicCenterQueue {
             currentId = entries.getFirst().id();
         }
         return true;
+    }
+
+    /**
+     * Updates the stored slots of existing entries from a fresh snapshot without changing the queue order, current
+     * disc, history or shuffle cycle. Removed discs are ignored; every existing entry must be present in the snapshot.
+     *
+     * @throws IllegalArgumentException if an existing entry is missing from the snapshot
+     */
+    public void rebindSlots(List<DiscRecord> discs) {
+        Objects.requireNonNull(discs, "discs");
+        Map<UUID, Integer> slotById = new HashMap<>();
+        for (DiscRecord disc : discs) {
+            if (slotById.put(disc.id(), disc.slot()) != null) {
+                throw new IllegalArgumentException("Duplicate disc id in snapshot: " + disc.id());
+            }
+        }
+        for (int i = 0; i < entries.size(); i++) {
+            Entry entry = entries.get(i);
+            Integer slot = slotById.get(entry.id());
+            if (slot == null) {
+                throw new IllegalArgumentException("Disc missing from snapshot during slot rebind: " + entry.id());
+            }
+            entries.set(i, new Entry(entry.id(), slot));
+        }
     }
 
     /**

@@ -50,7 +50,10 @@ public enum Lang {
     MODEL_SELECTOR_TITLE("model-selector-title", "&8Custom Model Data"),
     MODEL_SELECTOR_PREVIOUS("model-selector-previous", "< Previous"),
     MODEL_SELECTOR_NEXT("model-selector-next", "Next >"),
-    MUSIC_CENTER_OPEN("music-center-open", "&6Music center");
+    MUSIC_CENTER_OPEN("music-center-open", "&6Music center"),
+    MUSIC_CENTER_FILE_UNAVAILABLE("music-center-file-unavailable", "&cCannot play %song_name%: the music file is missing or damaged."),
+    MUSIC_CENTER_UNSUPPORTED_DISC("music-center-unsupported-disc", "&cCannot play %song_name%: this disc has no playable music."),
+    MUSIC_CENTER_VANILLA_UNAVAILABLE("music-center-vanilla-unavailable", "&cCannot play %song_name%: this song is not available on the server.");
 
     private final String path;
     private final String def;

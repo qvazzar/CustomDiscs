@@ -6,6 +6,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -35,11 +36,19 @@ public final class MusicCenterExchangeService {
     private final MusicCenterRepository repository;
     private final MusicCenterLibrary library;
     private final Logger logger;
+    private final Consumer<UUID> libraryChangeListener;
 
     public MusicCenterExchangeService(MusicCenterRepository repository, MusicCenterLibrary library, Logger logger) {
+        this(repository, library, logger, centerId -> {
+        });
+    }
+
+    public MusicCenterExchangeService(MusicCenterRepository repository, MusicCenterLibrary library, Logger logger,
+                                      Consumer<UUID> libraryChangeListener) {
         this.repository = Objects.requireNonNull(repository, "repository");
         this.library = Objects.requireNonNull(library, "library");
         this.logger = Objects.requireNonNull(logger, "logger");
+        this.libraryChangeListener = Objects.requireNonNull(libraryChangeListener, "libraryChangeListener");
     }
 
     public ExchangeResult prepareDeposit(UUID centerId, UUID playerId, int slot, byte[] itemData) {
@@ -65,6 +74,7 @@ public final class MusicCenterExchangeService {
         try {
             JournalEntry committed = repository.completeDeposit(journalId);
             library.refresh(committed.centerId());
+            notifyLibraryChanged(committed.centerId());
             return new ExchangeResult(ExchangeStatus.OK, committed, null);
         } catch (ExchangeRejectedException e) {
             Optional<JournalEntry> existing = repository.findJournal(journalId);
@@ -99,6 +109,7 @@ public final class MusicCenterExchangeService {
         try {
             JournalEntry operation = repository.prepareWithdraw(centerId, playerId, slot);
             library.refresh(centerId);
+            notifyLibraryChanged(centerId);
             return new ExchangeResult(ExchangeStatus.OK, operation, null);
         } catch (ExchangeRejectedException e) {
             return new ExchangeResult(e.status(), null, e.getMessage());
@@ -132,6 +143,7 @@ public final class MusicCenterExchangeService {
         try {
             JournalEntry rolledBack = repository.rollbackPreparedWithdraw(journalId, reason);
             library.refresh(rolledBack.centerId());
+            notifyLibraryChanged(rolledBack.centerId());
             return new ExchangeResult(ExchangeStatus.OK, rolledBack, null);
         } catch (ExchangeRejectedException e) {
             return disputeAfterFailure(journalId, "Withdrawal rollback failed: " + e.getMessage());
@@ -150,6 +162,7 @@ public final class MusicCenterExchangeService {
                         "No active music center at " + position);
             }
             library.removeSession(operation.get().centerId());
+            notifyLibraryChanged(operation.get().centerId());
             return new ExchangeResult(ExchangeStatus.OK, operation.get(), null);
         } catch (RuntimeException e) {
             logger.log(Level.SEVERE, "Failed to prepare destruction at " + position, e);
@@ -167,6 +180,7 @@ public final class MusicCenterExchangeService {
                         "No active music center instance " + instanceId + " at " + position);
             }
             library.removeSession(operation.get().centerId());
+            notifyLibraryChanged(operation.get().centerId());
             return new ExchangeResult(ExchangeStatus.OK, operation.get(), null);
         } catch (RuntimeException e) {
             logger.log(Level.SEVERE, "Failed to prepare destruction center=" + instanceId
@@ -189,6 +203,7 @@ public final class MusicCenterExchangeService {
             }
             JournalEntry entry = disputed.get();
             library.refresh(entry.centerId());
+            notifyLibraryChanged(entry.centerId());
             statusLog(entry, reason);
             return new ExchangeResult(ExchangeStatus.DISPUTED, entry, reason);
         } catch (RuntimeException e) {
@@ -282,6 +297,17 @@ public final class MusicCenterExchangeService {
             return new ExchangeResult(ExchangeStatus.DISPUTED, result.operation(), reason);
         }
         return new ExchangeResult(ExchangeStatus.FAILED, null, reason);
+    }
+
+    private void notifyLibraryChanged(UUID centerId) {
+        if (centerId == null) {
+            return;
+        }
+        try {
+            libraryChangeListener.accept(centerId);
+        } catch (RuntimeException e) {
+            logger.log(Level.WARNING, "Music center library change listener failed center=" + centerId, e);
+        }
     }
 
     private void statusLog(JournalEntry entry, String reason) {

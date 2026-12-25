@@ -1,7 +1,6 @@
 package me.Navoei.customdiscsplugin.musiccenter.bukkit;
 
 import me.Navoei.customdiscsplugin.CustomDiscs;
-import me.Navoei.customdiscsplugin.PlayerManager;
 import me.Navoei.customdiscsplugin.musiccenter.CenterLoadState;
 import me.Navoei.customdiscsplugin.musiccenter.CenterPosition;
 import me.Navoei.customdiscsplugin.musiccenter.CenterRecord;
@@ -72,6 +71,7 @@ public final class MusicCenterManager {
     private MusicCenterLibrary library;
     private MusicCenterExchangeService exchangeService;
     private MusicCenterPlayerExchange playerExchange;
+    private MusicCenterPlaybackManager playbackManager;
 
     public MusicCenterManager(CustomDiscs plugin, Logger logger) {
         this.plugin = Objects.requireNonNull(plugin, "plugin");
@@ -92,7 +92,8 @@ public final class MusicCenterManager {
                 database = MusicCenterDatabase.open(databasePath, logger);
                 repository = new MusicCenterRepository(database, logger);
                 library = new MusicCenterLibrary(repository, logger);
-                exchangeService = new MusicCenterExchangeService(repository, library, logger);
+                playbackManager = new MusicCenterPlaybackManager(plugin, this, library, repository, logger);
+                exchangeService = new MusicCenterExchangeService(repository, library, logger, this::notifyLibraryChanged);
                 playerExchange = new MusicCenterPlayerExchange(this, exchangeService, logger);
                 List<JournalEntry> recovered = exchangeService.recoverInterruptedOperations();
                 if (!recovered.isEmpty()) {
@@ -132,6 +133,17 @@ public final class MusicCenterManager {
 
     public MusicCenterLibrary library() {
         return library;
+    }
+
+    public MusicCenterPlaybackManager playbackManager() {
+        return playbackManager;
+    }
+
+    private void notifyLibraryChanged(UUID centerId) {
+        MusicCenterPlaybackManager playback = playbackManager;
+        if (playback != null) {
+            playback.onLibraryChanged(centerId);
+        }
     }
 
     public MusicCenterRepository repository() {
@@ -282,19 +294,11 @@ public final class MusicCenterManager {
                 return;
             }
             acceptingTasks = false;
+            if (playbackManager != null) {
+                playbackManager.shutdown();
+                playbackManager = null;
+            }
             if (library != null) {
-                for (CenterSession session : library.allSessions()) {
-                    if (session.center() == null) {
-                        continue;
-                    }
-                    World world = plugin.getServer().getWorld(session.position().worldId());
-                    if (world == null) {
-                        continue;
-                    }
-                    Location location = new Location(world, session.position().x(),
-                            session.position().y(), session.position().z());
-                    PlayerManager.instance().stopLocationalAudio(location);
-                }
                 library.clear();
             }
             databaseExecutor.shutdown();
@@ -388,6 +392,9 @@ public final class MusicCenterManager {
         if (!isAvailable() || location.getWorld() == null || instanceId == null) {
             return;
         }
+        if (playbackManager != null) {
+            playbackManager.unloadCenter(instanceId);
+        }
         Location dropLocation = location.clone();
         CenterPosition position = positionOf(dropLocation);
         runDatabase("prepare destruction instance=" + instanceId + " at " + describe(position), () -> {
@@ -452,6 +459,9 @@ public final class MusicCenterManager {
         for (CenterSession session : sessions) {
             CenterPosition position = session.position();
             UUID centerId = session.center() == null ? null : session.center().id();
+            if (centerId != null && playbackManager != null) {
+                playbackManager.unloadCenter(centerId);
+            }
             bumpPositionEpoch(position);
             if (world.isChunkLoaded(chunkX, chunkZ)) {
                 Location location = new Location(world, position.x(), position.y(), position.z());
@@ -478,7 +488,6 @@ public final class MusicCenterManager {
                         blockMarker.clear(location.getBlock(), centerId);
                     }
                 }
-                PlayerManager.instance().stopLocationalAudio(location);
             }
             if (centerId != null) {
                 library.removeSession(centerId);
@@ -525,6 +534,9 @@ public final class MusicCenterManager {
         Location currentLocation = new Location(world, position.x(), position.y(), position.z());
         if (!blockMatcher.isMusicCenter(currentLocation)) {
             UUID centerId = instanceId;
+            if (playbackManager != null) {
+                playbackManager.unloadCenter(centerId);
+            }
             runDatabase("detach missing center " + centerId, () -> {
                 repository.detachCenter(centerId);
                 library.removeSession(centerId);
@@ -550,6 +562,10 @@ public final class MusicCenterManager {
             return;
         }
         library.publishLoaded(position, instanceId, validated);
+        if (playbackManager != null
+                && library.findById(instanceId).map(current -> current == validated).orElse(false)) {
+            playbackManager.onCenterLoaded(validated);
+        }
         if (validated.state() == CenterLoadState.FAILED) {
             logger.warning("Music center " + instanceId + " at " + describe(position)
                     + " could not be loaded; content changes stay blocked: " + validated.error());
@@ -574,6 +590,9 @@ public final class MusicCenterManager {
                 blockMarker.clear(location.getBlock(), record.id());
             }
             UUID centerId = record.id();
+            if (playbackManager != null) {
+                playbackManager.unloadCenter(centerId);
+            }
             runDatabase("detach center " + centerId, () -> {
                 repository.detachCenter(centerId);
                 library.removeSession(centerId);
@@ -612,7 +631,9 @@ public final class MusicCenterManager {
             disputeDestroyedContents(operation, "Music center instance is still present; destruction not confirmed");
             return;
         }
-        PlayerManager.instance().stopLocationalAudio(location);
+        if (playbackManager != null) {
+            playbackManager.unloadCenter(operation.centerId());
+        }
         library.removeSession(operation.centerId());
         boolean allDropped = true;
         String failure = null;
