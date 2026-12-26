@@ -75,9 +75,11 @@ public enum Lang {
     MUSIC_CENTER_REPEAT_ONE("music-center-repeat-one", "One track"),
     MUSIC_CENTER_REPEAT_ACTIVE("music-center-repeat-active", "&a> %mode%"),
     MUSIC_CENTER_REPEAT_INACTIVE("music-center-repeat-inactive", "&7%mode%"),
-    MUSIC_CENTER_HINT_LEFT_CLICK("music-center-hint-left-click", "&7Left-click: select or assign a slot."),
-    MUSIC_CENTER_HINT_RIGHT_CLICK("music-center-hint-right-click", "&7Right-click: play this disc."),
-    MUSIC_CENTER_HINT_SHIFT_CLICK("music-center-hint-shift-click", "&7Shift+left-click: take this disc."),
+    MUSIC_CENTER_HINT_LEFT_CLICK("music-center-hint-left-click", "&7Left-click: take, place, or swap."),
+    MUSIC_CENTER_HINT_RIGHT_CLICK("music-center-hint-right-click", "&7Right-click: play the disc or place it."),
+    MUSIC_CENTER_HINT_SHIFT_CLICK("music-center-hint-shift-click", "&7Shift+left-click: move the disc."),
+    MUSIC_CENTER_HINT_DROP("music-center-hint-drop", "&7Press Q: drop the disc."),
+    MUSIC_CENTER_RESERVED("music-center-reserved", "&cReserved by another player."),
     MUSIC_CENTER_CONTROL_PREVIOUS_NAME("music-center-control-previous-name", "&ePrevious"),
     MUSIC_CENTER_CONTROL_PREVIOUS_LORE("music-center-control-previous-lore", "&7Go back in playback history."),
     MUSIC_CENTER_CONTROL_NEXT_NAME("music-center-control-next-name", "&eNext"),
@@ -94,7 +96,7 @@ public enum Lang {
     MUSIC_CENTER_CONTROL_TRACK_NUMBER("music-center-control-track-number",
             "&7Number: &f%position%&7/&f%total%"),
     MUSIC_CENTER_CONTROL_ADD_HINT("music-center-control-add-hint",
-            "&7Add a disc: left-click it in your inventory, then left-click an empty library slot."),
+            "&7Keep a disc on your cursor, place it in the library, or shift-click a disc in your inventory."),
     MUSIC_CENTER_ITEM_CURRENT_MARK("music-center-item-current-mark", "&6Now playing"),
     MUSIC_CENTER_ITEM_SOURCE_MARK("music-center-item-source-mark", "&aSelected as source");
 

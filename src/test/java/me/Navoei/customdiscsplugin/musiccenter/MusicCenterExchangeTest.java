@@ -399,6 +399,160 @@ class MusicCenterExchangeTest {
         assertTrue(exchange.commitDeposit(journalId).isSuccess());
     }
 
+    @Test
+    void replacementDeposit_abortKeepsOriginalAndMoveCommitsBothDiscs() {
+        UUID centerId = newCenter();
+        byte[] original = bytes("original");
+        byte[] incoming = bytes("incoming");
+        UUID originalId = depositAndGetDisc(centerId, original, 0);
+
+        ExchangeResult prepared = exchange.prepareReplacementDeposit(centerId, UUID.randomUUID(), 0,
+                incoming, originalId);
+        assertTrue(prepared.isSuccess(), prepared.message());
+        JournalEntry pending = prepared.operation();
+        assertEquals(JournalState.PREPARED, pending.state());
+        assertEquals(1, repository.findDiscs(centerId).size());
+        assertArrayEquals(original, repository.findDiscAt(centerId, 0).orElseThrow().itemData());
+
+        ExchangeResult aborted = exchange.abortPreparedDeposit(pending.id(), "cancel");
+        assertTrue(aborted.isSuccess());
+        assertEquals(JournalState.ABORTED, aborted.operation().state());
+        assertEquals(originalId, repository.findDiscAt(centerId, 0).orElseThrow().id());
+
+        ExchangeResult second = exchange.prepareReplacementDeposit(centerId, UUID.randomUUID(), 0,
+                incoming, originalId);
+        assertTrue(second.isSuccess(), second.message());
+        UUID incomingId = second.operation().items().getFirst().itemId();
+        ExchangeResult moved = exchange.commitReplacementMove(second.operation().id(), originalId, 1);
+        assertTrue(moved.isSuccess(), moved.message());
+        assertEquals(JournalState.COMMITTED, moved.operation().state());
+        assertEquals(originalId, repository.findDiscAt(centerId, 1).orElseThrow().id());
+        assertArrayEquals(original, repository.findDiscAt(centerId, 1).orElseThrow().itemData());
+        assertEquals(incomingId, repository.findDiscAt(centerId, 0).orElseThrow().id());
+        assertArrayEquals(incoming, repository.findDiscAt(centerId, 0).orElseThrow().itemData());
+        assertEquals(2, library.findById(centerId).orElseThrow().discs().size());
+    }
+
+    @Test
+    void replacementExtraction_endAndRollbackKeepSingleCopy() {
+        UUID centerId = newCenter();
+        byte[] original = bytes("original");
+        byte[] incoming = bytes("incoming");
+        UUID originalId = depositAndGetDisc(centerId, original, 0);
+
+        ExchangeResult prepared = exchange.prepareReplacementDeposit(centerId, UUID.randomUUID(), 0,
+                incoming, originalId);
+        assertTrue(prepared.isSuccess(), prepared.message());
+        ExchangeResult begun = exchange.beginReplacementWithdraw(prepared.operation().id(),
+                UUID.randomUUID(), originalId);
+        assertTrue(begun.isSuccess(), begun.message());
+        assertEquals(JournalOperationType.WITHDRAW, begun.operation().operationType());
+        assertTrue(repository.findDiscAt(centerId, 0).isEmpty());
+        assertTrue(exchange.isRetired(originalId));
+        assertEquals(JournalState.PREPARED,
+                repository.findJournal(prepared.operation().id()).orElseThrow().state());
+
+        ExchangeResult rolledBack = exchange.rollbackReplacementWithdraw(begun.operation().id(), "cancel");
+        assertTrue(rolledBack.isSuccess(), rolledBack.message());
+        assertEquals(JournalState.ABORTED, rolledBack.operation().state());
+        assertEquals(originalId, repository.findDiscAt(centerId, 0).orElseThrow().id());
+        assertFalse(exchange.isRetired(originalId));
+        assertEquals(JournalState.PREPARED,
+                repository.findJournal(prepared.operation().id()).orElseThrow().state());
+
+        ExchangeResult begunAgain = exchange.beginReplacementWithdraw(prepared.operation().id(),
+                UUID.randomUUID(), originalId);
+        assertTrue(begunAgain.isSuccess(), begunAgain.message());
+        ExchangeResult committed = exchange.completeReplacementExtraction(prepared.operation().id(),
+                begunAgain.operation().id());
+        assertTrue(committed.isSuccess(), committed.message());
+        assertEquals(JournalState.COMMITTED, committed.operation().state());
+        assertEquals(JournalState.COMMITTED,
+                repository.findJournal(begunAgain.operation().id()).orElseThrow().state());
+        assertTrue(repository.findDiscAt(centerId, 0).isPresent());
+        assertNotEquals(originalId, repository.findDiscAt(centerId, 0).orElseThrow().id());
+        assertArrayEquals(incoming, repository.findDiscAt(centerId, 0).orElseThrow().itemData());
+        assertTrue(exchange.isRetired(originalId));
+        assertEquals(1, repository.findDiscs(centerId).size());
+    }
+
+    @Test
+    void replacementInterrupted_disputesIncomingAndKeepsOriginalDisc() {
+        UUID centerId = newCenter();
+        UUID originalId = depositAndGetDisc(centerId, bytes("original"), 0);
+        ExchangeResult prepared = exchange.prepareReplacementDeposit(centerId, UUID.randomUUID(), 0,
+                bytes("incoming"), originalId);
+        assertTrue(prepared.isSuccess());
+        UUID incomingId = prepared.operation().items().getFirst().itemId();
+
+        List<JournalEntry> recovered = exchange.recoverInterruptedOperations();
+
+        assertEquals(1, recovered.size());
+        assertEquals(JournalState.DISPUTED, recovered.getFirst().state());
+        assertTrue(exchange.blockedItemIds().contains(incomingId));
+        assertFalse(exchange.isBlocked(originalId));
+        assertEquals(originalId, repository.findDiscAt(centerId, 0).orElseThrow().id());
+        ExchangeResult confirmed = exchange.confirmDisputedOperation(prepared.operation().id());
+        assertTrue(confirmed.isSuccess());
+        assertFalse(exchange.isBlocked(incomingId));
+        assertEquals(1, repository.findDiscs(centerId).size());
+    }
+
+    @Test
+    void exchange_commitAndRollbackAreJournaledAndRecoverWithoutReissue() {
+        UUID centerId = newCenter();
+        byte[] original = bytes("original");
+        byte[] incoming = bytes("incoming");
+        UUID originalId = depositAndGetDisc(centerId, original, 0);
+
+        ExchangeResult prepared = exchange.prepareExchange(centerId, UUID.randomUUID(), 0, incoming, originalId);
+        assertTrue(prepared.isSuccess(), prepared.message());
+        UUID incomingId = prepared.operation().items().stream()
+                .map(JournalItem::itemId)
+                .filter(id -> !id.equals(originalId))
+                .findFirst()
+                .orElseThrow();
+        assertTrue(repository.findDiscAt(centerId, 0).isEmpty());
+        assertTrue(exchange.isRetired(originalId));
+        ExchangeResult committed = exchange.commitExchange(prepared.operation().id(), originalId);
+        assertTrue(committed.isSuccess(), committed.message());
+        assertEquals(incomingId, repository.findDiscAt(centerId, 0).orElseThrow().id());
+        assertArrayEquals(incoming, repository.findDiscAt(centerId, 0).orElseThrow().itemData());
+
+        UUID rollbackCenter = newCenter();
+        UUID outgoingId = depositAndGetDisc(rollbackCenter, bytes("outgoing"), 2);
+        ExchangeResult rollbackPrepared = exchange.prepareExchange(rollbackCenter, UUID.randomUUID(), 2,
+                bytes("replacement"), outgoingId);
+        assertTrue(rollbackPrepared.isSuccess(), rollbackPrepared.message());
+        ExchangeResult rolledBack = exchange.rollbackExchange(rollbackPrepared.operation().id(),
+                outgoingId, "cancelled");
+        assertTrue(rolledBack.isSuccess(), rolledBack.message());
+        assertEquals(JournalState.ABORTED, rolledBack.operation().state());
+        assertEquals(outgoingId, repository.findDiscAt(rollbackCenter, 2).orElseThrow().id());
+        assertFalse(exchange.isRetired(outgoingId));
+
+        UUID recoveryCenter = newCenter();
+        UUID recoveryOutgoing = depositAndGetDisc(recoveryCenter, bytes("recover-out"), 1);
+        ExchangeResult interrupted = exchange.prepareExchange(recoveryCenter, UUID.randomUUID(), 1,
+                bytes("recover-in"), recoveryOutgoing);
+        assertTrue(interrupted.isSuccess());
+        UUID interruptedIncoming = interrupted.operation().items().stream()
+                .map(JournalItem::itemId)
+                .filter(id -> !id.equals(recoveryOutgoing))
+                .findFirst()
+                .orElseThrow();
+        List<JournalEntry> recovered = exchange.recoverInterruptedOperations();
+        assertEquals(1, recovered.size());
+        assertEquals(JournalState.DISPUTED, recovered.getFirst().state());
+        assertTrue(exchange.blockedItemIds().containsAll(Set.of(recoveryOutgoing, interruptedIncoming)));
+        assertTrue(exchange.isRetired(recoveryOutgoing));
+        assertTrue(repository.findDiscAt(recoveryCenter, 1).isEmpty());
+        ExchangeResult confirmed = exchange.confirmDisputedOperation(interrupted.operation().id());
+        assertTrue(confirmed.isSuccess());
+        assertTrue(exchange.isRetired(recoveryOutgoing));
+        assertTrue(repository.findDiscAt(recoveryCenter, 1).isEmpty());
+    }
+
     private UUID newCenter() {
         return library.load(new CenterPosition(UUID.randomUUID(), 0, 64, 0)).center().id();
     }

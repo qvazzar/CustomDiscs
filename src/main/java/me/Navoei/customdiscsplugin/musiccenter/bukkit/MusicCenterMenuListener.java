@@ -4,18 +4,20 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryCreativeEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerRespawnEvent;
 import org.bukkit.event.player.PlayerSwapHandItemsEvent;
 import org.bukkit.inventory.InventoryView;
 
 /**
- * Cancels every unmanaged interaction with the virtual music center menu and forwards handled clicks to the
- * menu manager.
+ * Routes music center menu interactions to the menu manager. Lower player inventory interactions stay vanilla
+ * unless they touch the virtual library or a managed cursor disc.
  */
 public final class MusicCenterMenuListener implements Listener {
 
@@ -39,9 +41,7 @@ public final class MusicCenterMenuListener implements Listener {
 
     @EventHandler(priority = EventPriority.LOWEST)
     public void onInventoryDrag(InventoryDragEvent event) {
-        if (isMenuView(event.getView())) {
-            event.setCancelled(true);
-        }
+        menuManager.handleDrag(event);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -59,10 +59,24 @@ public final class MusicCenterMenuListener implements Listener {
         menuManager.handleQuit(event.getPlayer());
     }
 
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onPlayerDeath(PlayerDeathEvent event) {
+        if (event.isCancelled()) {
+            menuManager.handleDeathCancelled(event.getEntity());
+        } else {
+            menuManager.handleDeath(event.getEntity());
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onPlayerRespawn(PlayerRespawnEvent event) {
+        menuManager.handleRespawn(event.getPlayer());
+    }
+
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onPlayerDrop(PlayerDropItemEvent event) {
-        if (event.getPlayer().getOpenInventory().getTopInventory().getHolder() instanceof MusicCenterMenu) {
-            event.setCancelled(true);
+        if (event.getPlayer().getOpenInventory().getTopInventory().getHolder() instanceof MusicCenterMenu menu) {
+            menuManager.handleManagedDrop(event.getPlayer(), menu, event);
         }
     }
 

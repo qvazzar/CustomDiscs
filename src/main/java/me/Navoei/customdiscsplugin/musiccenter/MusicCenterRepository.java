@@ -307,6 +307,483 @@ public final class MusicCenterRepository {
         });
     }
 
+    /**
+     * Reserves a library slot that is still occupied by a held disc for an incoming replacement item. The existing
+     * disc stays in the library until the pending swap is moved or extracted.
+     */
+    public JournalEntry prepareReplacementDeposit(UUID centerId, UUID playerId, int slot, byte[] itemData,
+                                                  UUID newItemId, UUID expectedExistingId) {
+        Objects.requireNonNull(centerId, "centerId");
+        Objects.requireNonNull(playerId, "playerId");
+        Objects.requireNonNull(itemData, "itemData");
+        Objects.requireNonNull(newItemId, "newItemId");
+        Objects.requireNonNull(expectedExistingId, "expectedExistingId");
+        validateSlot(slot);
+        if (itemData.length == 0) {
+            throw new ExchangeRejectedException(ExchangeStatus.REJECTED_INVALID, "Empty item snapshot");
+        }
+        byte[] data = itemData.clone();
+        return database.inTransaction(connection -> {
+            CenterRecord center = findCenterById(connection, centerId)
+                    .orElseThrow(() -> new ExchangeRejectedException(ExchangeStatus.REJECTED_NOT_FOUND,
+                            "Center not found: " + centerId));
+            if (center.status() != CenterStatus.ACTIVE) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_CENTER_NOT_READY,
+                        "Center is not active: " + centerId);
+            }
+            DiscRecord existing = findDiscAt(connection, centerId, slot)
+                    .orElseThrow(() -> new ExchangeRejectedException(ExchangeStatus.REJECTED_NOT_FOUND,
+                            "Disc not found in slot " + slot));
+            if (!existing.id().equals(expectedExistingId)) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_STALE,
+                        "Center slot " + slot + " changed before replacement");
+            }
+            if (isSlotReserved(connection, centerId, slot, null)) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_SLOT_OCCUPIED,
+                        "Center slot " + slot + " is already reserved");
+            }
+            if (isBlocked(connection, newItemId) || isRetired(connection, newItemId)) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_BLOCKED,
+                        "Item is blocked: " + newItemId);
+            }
+            UUID journalId = UUID.randomUUID();
+            long now = System.currentTimeMillis();
+            insertJournal(connection, journalId, JournalOperationType.DEPOSIT, JournalState.PREPARED,
+                    centerId, playerId, null, slot, null, now);
+            insertJournalItem(connection, journalId, newItemId, slot, data);
+            return loadJournal(connection, journalId)
+                    .orElseThrow(() -> new MusicCenterStorageException("Journal " + journalId + " not found"));
+        });
+    }
+
+    /**
+     * Moves the held disc from the reserved slot to a free library slot and commits the pending replacement item
+     * into the freed slot in one transaction.
+     */
+    public JournalEntry commitReplacementMove(UUID journalId, UUID expectedExistingId, int targetSlot) {
+        Objects.requireNonNull(journalId, "journalId");
+        Objects.requireNonNull(expectedExistingId, "expectedExistingId");
+        validateSlot(targetSlot);
+        return database.inTransaction(connection -> {
+            JournalEntry journal = requireJournal(connection, journalId);
+            if (journal.operationType() != JournalOperationType.DEPOSIT
+                    || journal.state() != JournalState.PREPARED
+                    || journal.targetSlot() == null
+                    || journal.items().size() != 1) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_INVALID,
+                        "Journal " + journalId + " is not a pending replacement deposit");
+            }
+            int sourceSlot = journal.targetSlot();
+            validateSlot(sourceSlot);
+            if (sourceSlot == targetSlot) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_INVALID,
+                        "Replacement target must be a different slot");
+            }
+            CenterRecord center = findCenterById(connection, journal.centerId())
+                    .orElseThrow(() -> new ExchangeRejectedException(ExchangeStatus.REJECTED_NOT_FOUND,
+                            "Center not found: " + journal.centerId()));
+            if (center.status() != CenterStatus.ACTIVE) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_CENTER_NOT_READY,
+                        "Center is not active: " + journal.centerId());
+            }
+            DiscRecord existing = findDiscAt(connection, journal.centerId(), sourceSlot)
+                    .orElseThrow(() -> new ExchangeRejectedException(ExchangeStatus.REJECTED_NOT_FOUND,
+                            "Disc not found in slot " + sourceSlot));
+            if (!existing.id().equals(expectedExistingId)) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_STALE,
+                        "Held disc changed in slot " + sourceSlot);
+            }
+            if (findDiscAt(connection, journal.centerId(), targetSlot).isPresent()
+                    || isSlotReserved(connection, journal.centerId(), targetSlot, null)
+                    || isSlotReserved(connection, journal.centerId(), sourceSlot, journalId)) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_SLOT_OCCUPIED,
+                        "Target library slot " + targetSlot + " is occupied or reserved");
+            }
+            JournalItem incoming = journal.items().getFirst();
+            if (isBlocked(connection, incoming.itemId()) || isRetired(connection, incoming.itemId())) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_BLOCKED,
+                        "Item is blocked: " + incoming.itemId());
+            }
+            long now = System.currentTimeMillis();
+            deleteDisc(connection, existing.id());
+            insertDiscPreservingCreatedAt(connection, existing.id(), journal.centerId(), targetSlot,
+                    existing.itemData(), existing.createdAt(), now);
+            insertDisc(connection, incoming.itemId(), journal.centerId(), sourceSlot, incoming.itemData(), now);
+            bumpCenterVersion(connection, journal.centerId(), now);
+            updateJournalState(connection, journalId, JournalState.COMMITTED, null, now);
+            return loadJournal(connection, journalId)
+                    .orElseThrow(() -> new MusicCenterStorageException("Journal " + journalId + " not found"));
+        });
+    }
+
+    /**
+     * Removes and retires the held disc for extraction to the player while keeping the pending replacement deposit
+     * prepared in the same slot.
+     */
+    public JournalEntry beginReplacementWithdraw(UUID pendingDepositJournalId, UUID playerId,
+                                                 UUID expectedExistingId) {
+        Objects.requireNonNull(pendingDepositJournalId, "pendingDepositJournalId");
+        Objects.requireNonNull(playerId, "playerId");
+        Objects.requireNonNull(expectedExistingId, "expectedExistingId");
+        return database.inTransaction(connection -> {
+            JournalEntry pending = requireJournal(connection, pendingDepositJournalId);
+            if (pending.operationType() != JournalOperationType.DEPOSIT
+                    || pending.state() != JournalState.PREPARED
+                    || pending.targetSlot() == null
+                    || pending.items().size() != 1) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_INVALID,
+                        "Journal " + pendingDepositJournalId + " is not a pending replacement deposit");
+            }
+            int slot = pending.targetSlot();
+            validateSlot(slot);
+            CenterRecord center = findCenterById(connection, pending.centerId())
+                    .orElseThrow(() -> new ExchangeRejectedException(ExchangeStatus.REJECTED_NOT_FOUND,
+                            "Center not found: " + pending.centerId()));
+            if (center.status() != CenterStatus.ACTIVE) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_CENTER_NOT_READY,
+                        "Center is not active: " + pending.centerId());
+            }
+            DiscRecord existing = findDiscAt(connection, pending.centerId(), slot)
+                    .orElseThrow(() -> new ExchangeRejectedException(ExchangeStatus.REJECTED_NOT_FOUND,
+                            "Disc not found in slot " + slot));
+            if (!existing.id().equals(expectedExistingId)) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_STALE,
+                        "Held disc changed in slot " + slot);
+            }
+            if (isSlotReserved(connection, pending.centerId(), slot, pendingDepositJournalId)) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_SLOT_OCCUPIED,
+                        "Center slot " + slot + " is reserved by another operation");
+            }
+            JournalItem incoming = pending.items().getFirst();
+            if (isBlocked(connection, incoming.itemId()) || isRetired(connection, incoming.itemId())) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_BLOCKED,
+                        "Item is blocked: " + incoming.itemId());
+            }
+            UUID journalId = UUID.randomUUID();
+            long now = System.currentTimeMillis();
+            insertJournal(connection, journalId, JournalOperationType.WITHDRAW, JournalState.PREPARED,
+                    pending.centerId(), playerId, slot, null, null, now);
+            insertJournalItem(connection, journalId, existing.id(), slot, existing.itemData());
+            try (PreparedStatement retire = connection.prepareStatement("""
+                    INSERT INTO retired_items (item_id, journal_id, reason, created_at)
+                    VALUES (?, ?, 'withdraw', ?)""")) {
+                retire.setString(1, existing.id().toString());
+                retire.setString(2, journalId.toString());
+                retire.setLong(3, now);
+                retire.executeUpdate();
+            }
+            deleteDisc(connection, existing.id());
+            try (PreparedStatement update = connection.prepareStatement("""
+                    UPDATE music_centers
+                    SET state_version = state_version + 1,
+                        selected_disc_id = CASE WHEN selected_disc_id = ? THEN NULL ELSE selected_disc_id END,
+                        updated_at = ?
+                    WHERE id = ?""")) {
+                update.setString(1, existing.id().toString());
+                update.setLong(2, now);
+                update.setString(3, pending.centerId().toString());
+                update.executeUpdate();
+            }
+            return loadJournal(connection, journalId)
+                    .orElseThrow(() -> new MusicCenterStorageException("Journal " + journalId + " not found"));
+        });
+    }
+
+    /**
+     * Restores the held disc to its library slot after an aborted pending replacement extraction. The pending
+     * deposit journal stays prepared in the same slot.
+     */
+    public JournalEntry rollbackReplacementWithdraw(UUID withdrawJournalId, String reason) {
+        Objects.requireNonNull(withdrawJournalId, "withdrawJournalId");
+        String message = reason == null || reason.isBlank() ? "replacement withdrawal cancelled" : reason;
+        return database.inTransaction(connection -> {
+            JournalEntry journal = requireJournal(connection, withdrawJournalId);
+            if (journal.operationType() != JournalOperationType.WITHDRAW
+                    || journal.state() != JournalState.PREPARED
+                    || journal.sourceSlot() == null
+                    || journal.items().size() != 1) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_INVALID,
+                        "Journal " + withdrawJournalId + " is not a prepared replacement withdrawal");
+            }
+            int slot = journal.sourceSlot();
+            validateSlot(slot);
+            CenterRecord center = findCenterById(connection, journal.centerId())
+                    .orElseThrow(() -> new ExchangeRejectedException(ExchangeStatus.REJECTED_CENTER_NOT_READY,
+                            "Center not found for replacement rollback: " + journal.centerId()));
+            if (center.status() != CenterStatus.ACTIVE) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_CENTER_NOT_READY,
+                        "Center is not active for replacement rollback: " + journal.centerId());
+            }
+            if (findDiscAt(connection, journal.centerId(), slot).isPresent()) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_SLOT_OCCUPIED,
+                        "Center slot " + slot + " is occupied during replacement rollback");
+            }
+            if (hasNonDepositReservationExcluding(connection, journal.centerId(), slot, withdrawJournalId)) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_SLOT_OCCUPIED,
+                        "Center slot " + slot + " is reserved by another operation");
+            }
+            JournalItem item = journal.items().getFirst();
+            if (findDiscById(connection, item.itemId()).isPresent()) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_BLOCKED,
+                        "Disc " + item.itemId() + " already exists during replacement rollback");
+            }
+            long now = System.currentTimeMillis();
+            insertDisc(connection, item.itemId(), journal.centerId(), slot, item.itemData(), now);
+            bumpCenterVersion(connection, journal.centerId(), now);
+            try (PreparedStatement unretire = connection.prepareStatement("""
+                    DELETE FROM retired_items WHERE item_id = ? AND journal_id = ?""")) {
+                unretire.setString(1, item.itemId().toString());
+                unretire.setString(2, withdrawJournalId.toString());
+                unretire.executeUpdate();
+            }
+            updateJournalState(connection, withdrawJournalId, JournalState.ABORTED, message, now);
+            return loadJournal(connection, withdrawJournalId)
+                    .orElseThrow(() -> new MusicCenterStorageException("Journal " + withdrawJournalId + " not found"));
+        });
+    }
+
+    /**
+     * Commits both the pending replacement deposit and its extraction withdrawal after the held disc was delivered
+     * to the player.
+     */
+    public JournalEntry completeReplacementExtraction(UUID pendingDepositJournalId, UUID withdrawJournalId) {
+        Objects.requireNonNull(pendingDepositJournalId, "pendingDepositJournalId");
+        Objects.requireNonNull(withdrawJournalId, "withdrawJournalId");
+        return database.inTransaction(connection -> {
+            JournalEntry pending = requireJournal(connection, pendingDepositJournalId);
+            JournalEntry withdrawal = requireJournal(connection, withdrawJournalId);
+            if (pending.operationType() != JournalOperationType.DEPOSIT
+                    || pending.state() != JournalState.PREPARED
+                    || pending.targetSlot() == null
+                    || pending.items().size() != 1
+                    || withdrawal.operationType() != JournalOperationType.WITHDRAW
+                    || withdrawal.state() != JournalState.PREPARED
+                    || withdrawal.sourceSlot() == null
+                    || withdrawal.items().size() != 1
+                    || !pending.centerId().equals(withdrawal.centerId())
+                    || !pending.targetSlot().equals(withdrawal.sourceSlot())) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_INVALID,
+                        "Replacement journals do not match");
+            }
+            int slot = pending.targetSlot();
+            validateSlot(slot);
+            CenterRecord center = findCenterById(connection, pending.centerId())
+                    .orElseThrow(() -> new ExchangeRejectedException(ExchangeStatus.REJECTED_NOT_FOUND,
+                            "Center not found: " + pending.centerId()));
+            if (center.status() != CenterStatus.ACTIVE) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_CENTER_NOT_READY,
+                        "Center is not active: " + pending.centerId());
+            }
+            if (findDiscAt(connection, pending.centerId(), slot).isPresent()
+                    || isSlotReservedExcluding(connection, pending.centerId(), slot,
+                    Set.of(pendingDepositJournalId, withdrawJournalId))) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_SLOT_OCCUPIED,
+                        "Center slot " + slot + " is occupied or reserved");
+            }
+            JournalItem incoming = pending.items().getFirst();
+            if (isBlocked(connection, incoming.itemId()) || isRetired(connection, incoming.itemId())) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_BLOCKED,
+                        "Item is blocked: " + incoming.itemId());
+            }
+            long now = System.currentTimeMillis();
+            insertDisc(connection, incoming.itemId(), pending.centerId(), slot, incoming.itemData(), now);
+            bumpCenterVersion(connection, pending.centerId(), now);
+            updateJournalState(connection, withdrawJournalId, JournalState.COMMITTED, null, now);
+            updateJournalState(connection, pendingDepositJournalId, JournalState.COMMITTED, null, now);
+            return loadJournal(connection, pendingDepositJournalId)
+                    .orElseThrow(() -> new MusicCenterStorageException(
+                            "Journal " + pendingDepositJournalId + " not found"));
+        });
+    }
+
+    /**
+     * Atomically prepares an exchange between a library disc and a player item: the outgoing disc is retired and
+     * removed immediately, the incoming item is inserted only on commit.
+     */
+    public JournalEntry prepareExchange(UUID centerId, UUID playerId, int slot, byte[] incomingData,
+                                        UUID incomingItemId, UUID expectedOutgoingId) {
+        Objects.requireNonNull(centerId, "centerId");
+        Objects.requireNonNull(playerId, "playerId");
+        Objects.requireNonNull(incomingData, "incomingData");
+        Objects.requireNonNull(incomingItemId, "incomingItemId");
+        Objects.requireNonNull(expectedOutgoingId, "expectedOutgoingId");
+        validateSlot(slot);
+        if (incomingData.length == 0) {
+            throw new ExchangeRejectedException(ExchangeStatus.REJECTED_INVALID, "Empty incoming snapshot");
+        }
+        byte[] data = incomingData.clone();
+        return database.inTransaction(connection -> {
+            CenterRecord center = findCenterById(connection, centerId)
+                    .orElseThrow(() -> new ExchangeRejectedException(ExchangeStatus.REJECTED_NOT_FOUND,
+                            "Center not found: " + centerId));
+            if (center.status() != CenterStatus.ACTIVE) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_CENTER_NOT_READY,
+                        "Center is not active: " + centerId);
+            }
+            if (isSlotReserved(connection, centerId, slot, null)) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_SLOT_OCCUPIED,
+                        "Center slot " + slot + " is reserved");
+            }
+            DiscRecord outgoing = findDiscAt(connection, centerId, slot)
+                    .orElseThrow(() -> new ExchangeRejectedException(ExchangeStatus.REJECTED_NOT_FOUND,
+                            "Disc not found in slot " + slot));
+            if (!outgoing.id().equals(expectedOutgoingId)) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_STALE,
+                        "Center slot " + slot + " changed before exchange");
+            }
+            if (isBlocked(connection, outgoing.id()) || isRetired(connection, outgoing.id())
+                    || isBlocked(connection, incomingItemId) || isRetired(connection, incomingItemId)) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_BLOCKED,
+                        "Exchange item is blocked");
+            }
+            UUID journalId = UUID.randomUUID();
+            long now = System.currentTimeMillis();
+            insertJournal(connection, journalId, JournalOperationType.EXCHANGE, JournalState.PREPARED,
+                    centerId, playerId, slot, slot, null, now);
+            insertJournalItem(connection, journalId, outgoing.id(), slot, outgoing.itemData());
+            insertJournalItem(connection, journalId, incomingItemId, slot, data);
+            try (PreparedStatement retire = connection.prepareStatement("""
+                    INSERT INTO retired_items (item_id, journal_id, reason, created_at)
+                    VALUES (?, ?, 'exchange', ?)""")) {
+                retire.setString(1, outgoing.id().toString());
+                retire.setString(2, journalId.toString());
+                retire.setLong(3, now);
+                retire.executeUpdate();
+            }
+            deleteDisc(connection, outgoing.id());
+            try (PreparedStatement update = connection.prepareStatement("""
+                    UPDATE music_centers
+                    SET state_version = state_version + 1,
+                        selected_disc_id = CASE WHEN selected_disc_id = ? THEN NULL ELSE selected_disc_id END,
+                        updated_at = ?
+                    WHERE id = ?""")) {
+                update.setString(1, outgoing.id().toString());
+                update.setLong(2, now);
+                update.setString(3, centerId.toString());
+                update.executeUpdate();
+            }
+            return loadJournal(connection, journalId)
+                    .orElseThrow(() -> new MusicCenterStorageException("Journal " + journalId + " not found"));
+        });
+    }
+
+    /**
+     * Inserts the incoming exchange item into the reserved library slot after the player inventory was saved.
+     */
+    public JournalEntry completeExchange(UUID journalId, UUID outgoingId) {
+        Objects.requireNonNull(journalId, "journalId");
+        Objects.requireNonNull(outgoingId, "outgoingId");
+        return database.inTransaction(connection -> {
+            JournalEntry journal = requireJournal(connection, journalId);
+            if (journal.operationType() != JournalOperationType.EXCHANGE
+                    || journal.state() != JournalState.PREPARED
+                    || journal.sourceSlot() == null) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_INVALID,
+                        "Journal " + journalId + " is not a prepared exchange");
+            }
+            int slot = journal.sourceSlot();
+            validateSlot(slot);
+            CenterRecord center = findCenterById(connection, journal.centerId())
+                    .orElseThrow(() -> new ExchangeRejectedException(ExchangeStatus.REJECTED_NOT_FOUND,
+                            "Center not found: " + journal.centerId()));
+            if (center.status() != CenterStatus.ACTIVE) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_CENTER_NOT_READY,
+                        "Center is not active: " + journal.centerId());
+            }
+            if (journal.items().size() != 2) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_INVALID,
+                        "Exchange journal " + journalId + " has an invalid item count");
+            }
+            JournalItem incoming = null;
+            JournalItem outgoing = null;
+            for (JournalItem item : journal.items()) {
+                if (item.itemId().equals(outgoingId)) {
+                    outgoing = item;
+                } else {
+                    incoming = item;
+                }
+            }
+            if (incoming == null || outgoing == null) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_INVALID,
+                        "Exchange journal " + journalId + " does not match its items");
+            }
+            if (findDiscAt(connection, journal.centerId(), slot).isPresent()
+                    || isSlotReserved(connection, journal.centerId(), slot, journalId)) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_SLOT_OCCUPIED,
+                        "Center slot " + slot + " is occupied or reserved");
+            }
+            if (isBlocked(connection, incoming.itemId()) || isRetired(connection, incoming.itemId())) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_BLOCKED,
+                        "Exchange item is blocked: " + incoming.itemId());
+            }
+            long now = System.currentTimeMillis();
+            insertDisc(connection, incoming.itemId(), journal.centerId(), slot, incoming.itemData(), now);
+            bumpCenterVersion(connection, journal.centerId(), now);
+            updateJournalState(connection, journalId, JournalState.COMMITTED, null, now);
+            return loadJournal(connection, journalId)
+                    .orElseThrow(() -> new MusicCenterStorageException("Journal " + journalId + " not found"));
+        });
+    }
+
+    /**
+     * Restores the outgoing exchange disc when the exchange fails before the player inventory mutation.
+     */
+    public JournalEntry rollbackExchange(UUID journalId, UUID outgoingId, String reason) {
+        Objects.requireNonNull(journalId, "journalId");
+        Objects.requireNonNull(outgoingId, "outgoingId");
+        String message = reason == null || reason.isBlank() ? "exchange cancelled" : reason;
+        return database.inTransaction(connection -> {
+            JournalEntry journal = requireJournal(connection, journalId);
+            if (journal.operationType() != JournalOperationType.EXCHANGE
+                    || journal.state() != JournalState.PREPARED
+                    || journal.sourceSlot() == null) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_INVALID,
+                        "Journal " + journalId + " is not a prepared exchange");
+            }
+            int slot = journal.sourceSlot();
+            validateSlot(slot);
+            CenterRecord center = findCenterById(connection, journal.centerId())
+                    .orElseThrow(() -> new ExchangeRejectedException(ExchangeStatus.REJECTED_CENTER_NOT_READY,
+                            "Center not found for exchange rollback: " + journal.centerId()));
+            if (center.status() != CenterStatus.ACTIVE) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_CENTER_NOT_READY,
+                        "Center is not active for exchange rollback: " + journal.centerId());
+            }
+            if (findDiscAt(connection, journal.centerId(), slot).isPresent()
+                    || isSlotReserved(connection, journal.centerId(), slot, journalId)) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_SLOT_OCCUPIED,
+                        "Center slot " + slot + " is occupied or reserved during exchange rollback");
+            }
+            JournalItem outgoing = null;
+            for (JournalItem item : journal.items()) {
+                if (item.itemId().equals(outgoingId)) {
+                    outgoing = item;
+                    break;
+                }
+            }
+            if (outgoing == null) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_INVALID,
+                        "Exchange journal " + journalId + " has no outgoing item " + outgoingId);
+            }
+            if (findDiscById(connection, outgoing.itemId()).isPresent()) {
+                throw new ExchangeRejectedException(ExchangeStatus.REJECTED_BLOCKED,
+                        "Disc " + outgoing.itemId() + " already exists during exchange rollback");
+            }
+            long now = System.currentTimeMillis();
+            insertDisc(connection, outgoing.itemId(), journal.centerId(), slot, outgoing.itemData(), now);
+            bumpCenterVersion(connection, journal.centerId(), now);
+            try (PreparedStatement unretire = connection.prepareStatement("""
+                    DELETE FROM retired_items WHERE item_id = ? AND journal_id = ?""")) {
+                unretire.setString(1, outgoing.itemId().toString());
+                unretire.setString(2, journalId.toString());
+                unretire.executeUpdate();
+            }
+            updateJournalState(connection, journalId, JournalState.ABORTED, message, now);
+            return loadJournal(connection, journalId)
+                    .orElseThrow(() -> new MusicCenterStorageException("Journal " + journalId + " not found"));
+        });
+    }
+
     public JournalEntry completeDeposit(UUID journalId) {
         Objects.requireNonNull(journalId, "journalId");
         return database.inTransaction(connection -> {
@@ -908,8 +1385,8 @@ public final class MusicCenterRepository {
         String sql = """
                 SELECT 1 FROM exchange_journal
                 WHERE center_id = ? AND state = 'PREPARED'
-                  AND ((operation_type = 'DEPOSIT' AND target_slot = ?)
-                    OR (operation_type = 'WITHDRAW' AND source_slot = ?))"""
+                  AND ((operation_type IN ('DEPOSIT', 'EXCHANGE') AND target_slot = ?)
+                    OR (operation_type IN ('WITHDRAW', 'EXCHANGE') AND source_slot = ?))"""
                 + (excludingJournalId == null ? "" : " AND id <> ?");
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, centerId.toString());
@@ -918,6 +1395,45 @@ public final class MusicCenterRepository {
             if (excludingJournalId != null) {
                 statement.setString(4, excludingJournalId.toString());
             }
+            try (ResultSet resultSet = statement.executeQuery()) {
+                return resultSet.next();
+            }
+        }
+    }
+
+    private static boolean isSlotReservedExcluding(Connection connection, UUID centerId, int slot,
+                                                   Set<UUID> excludedJournalIds) throws SQLException {
+        String sql = """
+                SELECT id FROM exchange_journal
+                WHERE center_id = ? AND state = 'PREPARED'
+                  AND ((operation_type IN ('DEPOSIT', 'EXCHANGE') AND target_slot = ?)
+                    OR (operation_type IN ('WITHDRAW', 'EXCHANGE') AND source_slot = ?))""";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, centerId.toString());
+            statement.setInt(2, slot);
+            statement.setInt(3, slot);
+            try (ResultSet resultSet = statement.executeQuery()) {
+                while (resultSet.next()) {
+                    UUID journalId = UUID.fromString(resultSet.getString(1));
+                    if (!excludedJournalIds.contains(journalId)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+    }
+
+    private static boolean hasNonDepositReservationExcluding(Connection connection, UUID centerId, int slot,
+                                                             UUID excludedJournalId) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+                SELECT 1 FROM exchange_journal
+                WHERE center_id = ? AND state = 'PREPARED' AND id <> ?
+                  AND operation_type IN ('WITHDRAW', 'EXCHANGE')
+                  AND source_slot = ?""")) {
+            statement.setString(1, centerId.toString());
+            statement.setString(2, excludedJournalId.toString());
+            statement.setInt(3, slot);
             try (ResultSet resultSet = statement.executeQuery()) {
                 return resultSet.next();
             }

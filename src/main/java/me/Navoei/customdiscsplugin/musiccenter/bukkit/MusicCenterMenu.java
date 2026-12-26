@@ -9,7 +9,6 @@ import org.bukkit.Location;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
 
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -17,8 +16,9 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Virtual 45-slot music center menu. All clicks are handled by {@link MusicCenterMenuManager}; the item on the
- * player's real cursor stays empty and service items never leave the top inventory.
+ * Virtual 45-slot music center menu. The top inventory mirrors the SQLite library while real cursor movement and
+ * lower player inventory movement are coordinated by {@link MusicCenterMenuManager}. Service items never leave the
+ * top inventory.
  */
 public final class MusicCenterMenu implements InventoryHolder {
 
@@ -31,17 +31,22 @@ public final class MusicCenterMenu implements InventoryHolder {
     static final int CONTROL_NEXT = 41;
     static final int CONTROL_REPEAT = 43;
 
-    sealed interface Selection permits LibrarySelection, PlayerSelection {
-    }
-
-    record LibrarySelection(int slot, UUID discId) implements Selection {
-        LibrarySelection {
+    record HeldDisc(int slot, UUID discId, byte[] itemData) {
+        HeldDisc {
             Objects.requireNonNull(discId, "discId");
+            Objects.requireNonNull(itemData, "itemData");
+            itemData = itemData.clone();
+        }
+
+        @Override
+        public byte[] itemData() {
+            return itemData.clone();
         }
     }
 
-    record PlayerSelection(int slot, byte[] itemData) implements Selection {
-        PlayerSelection {
+    record PendingInsert(UUID journalId, int slot, byte[] itemData) {
+        PendingInsert {
+            Objects.requireNonNull(journalId, "journalId");
             Objects.requireNonNull(itemData, "itemData");
             itemData = itemData.clone();
         }
@@ -59,7 +64,10 @@ public final class MusicCenterMenu implements InventoryHolder {
     private final Inventory inventory;
     private final AtomicBoolean busy = new AtomicBoolean(false);
     private final Map<Integer, UUID> renderedDiscIds = new HashMap<>();
-    private Selection selection;
+    private HeldDisc heldDisc;
+    private PendingInsert pendingInsert;
+    private boolean cursorManaged;
+    private boolean deathDeferred;
     private long renderedVersion = -1L;
     private boolean closed;
 
@@ -107,16 +115,44 @@ public final class MusicCenterMenu implements InventoryHolder {
         this.renderedDiscIds.putAll(discIds);
     }
 
-    Selection selection() {
-        return selection;
+    HeldDisc heldDisc() {
+        return heldDisc;
     }
 
-    void setSelection(Selection selection) {
-        this.selection = selection;
+    void setHeldDisc(HeldDisc heldDisc) {
+        this.heldDisc = heldDisc;
     }
 
-    void clearSelection() {
-        this.selection = null;
+    void clearHeldDisc() {
+        this.heldDisc = null;
+    }
+
+    PendingInsert pendingInsert() {
+        return pendingInsert;
+    }
+
+    void setPendingInsert(PendingInsert pendingInsert) {
+        this.pendingInsert = pendingInsert;
+    }
+
+    void clearPendingInsert() {
+        this.pendingInsert = null;
+    }
+
+    boolean isCursorManaged() {
+        return cursorManaged;
+    }
+
+    void setCursorManaged(boolean cursorManaged) {
+        this.cursorManaged = cursorManaged;
+    }
+
+    boolean isDeathDeferred() {
+        return deathDeferred;
+    }
+
+    void setDeathDeferred(boolean deathDeferred) {
+        this.deathDeferred = deathDeferred;
     }
 
     boolean isClosed() {
@@ -144,7 +180,7 @@ public final class MusicCenterMenu implements InventoryHolder {
                 || slot == CONTROL_NEXT || slot == CONTROL_REPEAT;
     }
 
-    static boolean samePlayerSelection(PlayerSelection selection, byte[] itemData) {
-        return selection != null && itemData != null && Arrays.equals(selection.itemData(), itemData);
+    static boolean isLibrarySlot(int slot) {
+        return slot >= LIBRARY_START && slot < LIBRARY_END;
     }
 }

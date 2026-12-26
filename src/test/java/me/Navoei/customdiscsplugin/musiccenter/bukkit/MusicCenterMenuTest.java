@@ -161,11 +161,13 @@ class MusicCenterMenuTest {
         assertTrue(glint(secondCopy));
         assertEquals("First", plainName(firstCopy));
         assertEquals("Second", plainName(secondCopy));
-        assertEquals(List.of("Original first lore", "Left-click: select or assign a slot.",
-                "Right-click: play this disc.", "Shift+left-click: take this disc."), plainLore(firstCopy));
+        assertEquals(List.of("Original first lore", "Left-click: take, place, or swap.",
+                "Right-click: play the disc or place it.",
+                "Shift+left-click: move the disc.", "Press Q: drop the disc."), plainLore(firstCopy));
         assertEquals(List.of("Original second lore", "Now playing",
-                "Left-click: select or assign a slot.",
-                "Right-click: play this disc.", "Shift+left-click: take this disc."), plainLore(secondCopy));
+                "Left-click: take, place, or swap.",
+                "Right-click: play the disc or place it.",
+                "Shift+left-click: move the disc.", "Press Q: drop the disc."), plainLore(secondCopy));
         assertArrayEquals(secondBytes, second.itemData());
     }
 
@@ -215,20 +217,42 @@ class MusicCenterMenuTest {
     }
 
     @Test
-    void render_selectedSource_marksDiscCopyAndKeepsStoredMetadata() {
+    void render_heldDisc_hidesOwnSlotAndMarksReservedForOtherViewers() {
         DiscRecord first = disc(0, "First", "Original lore");
         byte[] originalBytes = first.itemData();
         CenterSession session = session(List.of(first));
-        MusicCenterMenu menu = prepareMenu();
-        menu.setSelection(new MusicCenterMenu.LibrarySelection(0, first.id()));
-        render(menu, session, status(false, null, null, false, RepeatMode.OFF, List.of(first.id())));
+        MusicCenterMenu ownerMenu = prepareMenu();
+        ownerMenu.setHeldDisc(new MusicCenterMenu.HeldDisc(0, first.id(), first.itemData()));
+        render(ownerMenu, session, status(false, null, null, false, RepeatMode.OFF, List.of(first.id())));
+        assertEmpty(ownerMenu.getInventory().getItem(0), "held slot must be hidden from owner");
 
+        MusicCenterMenu otherMenu = prepareMenu();
+        when(playback.status(centerId)).thenReturn(Optional.of(
+                status(false, null, null, false, RepeatMode.OFF, List.of(first.id()))));
+        MusicCenterMenuManager.render(otherMenu, player, session, playback, QUIET_LOGGER, java.util.Set.of(0));
+        ItemStack copy = otherMenu.getInventory().getItem(0);
+        assertNotNull(copy);
+        assertEquals(List.of("Original lore", "Reserved by another player.",
+                "Left-click: take, place, or swap.",
+                "Right-click: play the disc or place it.",
+                "Shift+left-click: move the disc.", "Press Q: drop the disc."), plainLore(copy));
+        assertArrayEquals(originalBytes, first.itemData());
+    }
+
+    @Test
+    void render_pendingInsert_showsIncomingDiscAtReservedSlotForOwner() {
+        DiscRecord held = disc(0, "Held", "Held lore");
+        DiscRecord replacement = disc(0, "Replacement", "Replacement lore");
+        CenterSession session = session(List.of(held));
+        MusicCenterMenu menu = prepareMenu();
+        menu.setHeldDisc(new MusicCenterMenu.HeldDisc(0, held.id(), held.itemData()));
+        menu.setPendingInsert(new MusicCenterMenu.PendingInsert(UUID.randomUUID(), 0, replacement.itemData()));
+        render(menu, session, status(false, null, null, false, RepeatMode.OFF, List.of(held.id())));
         ItemStack copy = menu.getInventory().getItem(0);
         assertNotNull(copy);
-        assertEquals(List.of("Original lore", "Selected as source",
-                "Left-click: select or assign a slot.",
-                "Right-click: play this disc.", "Shift+left-click: take this disc."), plainLore(copy));
-        assertArrayEquals(originalBytes, first.itemData());
+        assertEquals(Material.MUSIC_DISC_CAT, copy.getType());
+        assertEquals("Replacement", plainName(copy));
+        assertTrue(plainLore(copy).contains("Left-click: take, place, or swap."));
     }
 
     @Test
@@ -239,7 +263,7 @@ class MusicCenterMenuTest {
 
         assertEquals("Пуск", plainName(menu.getInventory().getItem(40)));
         assertEquals(List.of("Запустить воспроизведение с выбранной пластинки.",
-                "Добавить пластинку: ЛКМ по ней в инвентаре, затем ЛКМ по пустому слоту фонотеки."),
+                "Держи пластинку на курсоре, положи её в фонотеку или нажми Shift+ЛКМ по ней в инвентаре."),
                 plainLore(menu.getInventory().getItem(40)));
         assertEquals("Перемешивание: Выключено", plainName(menu.getInventory().getItem(37)));
         assertEquals(List.of("> Выкл.", "Вся очередь", "Один трек", "Изменить режим повтора."),
@@ -296,7 +320,7 @@ class MusicCenterMenuTest {
     }
 
     private static String addHint() {
-        return "Add a disc: left-click it in your inventory, then left-click an empty library slot.";
+        return "Keep a disc on your cursor, place it in the library, or shift-click a disc in your inventory.";
     }
 
     private static String plainName(ItemStack item) {

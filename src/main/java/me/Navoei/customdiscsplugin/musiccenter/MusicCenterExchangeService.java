@@ -123,6 +123,161 @@ public final class MusicCenterExchangeService {
         }
     }
 
+    public ExchangeResult prepareReplacementDeposit(UUID centerId, UUID playerId, int slot, byte[] itemData,
+                                                    UUID expectedExistingId) {
+        Objects.requireNonNull(centerId, "centerId");
+        Objects.requireNonNull(playerId, "playerId");
+        Objects.requireNonNull(itemData, "itemData");
+        Objects.requireNonNull(expectedExistingId, "expectedExistingId");
+        if (!library.isMutable(centerId)) {
+            return new ExchangeResult(ExchangeStatus.REJECTED_CENTER_NOT_READY, null,
+                    "Music center is not ready: " + centerId);
+        }
+        UUID newItemId = UUID.randomUUID();
+        try {
+            JournalEntry operation = repository.prepareReplacementDeposit(centerId, playerId, slot, itemData,
+                    newItemId, expectedExistingId);
+            return new ExchangeResult(ExchangeStatus.OK, operation, null);
+        } catch (ExchangeRejectedException e) {
+            return new ExchangeResult(e.status(), null, e.getMessage());
+        } catch (RuntimeException e) {
+            logger.log(Level.SEVERE, "Failed to prepare replacement deposit center=" + centerId
+                    + " player=" + playerId + " slot=" + slot, e);
+            return new ExchangeResult(ExchangeStatus.FAILED, null, e.getMessage());
+        }
+    }
+
+    public ExchangeResult commitReplacementMove(UUID journalId, UUID expectedExistingId, int targetSlot) {
+        Objects.requireNonNull(journalId, "journalId");
+        Objects.requireNonNull(expectedExistingId, "expectedExistingId");
+        try {
+            JournalEntry committed = repository.commitReplacementMove(journalId, expectedExistingId, targetSlot);
+            library.refresh(committed.centerId());
+            notifyLibraryChanged(committed.centerId());
+            return new ExchangeResult(ExchangeStatus.OK, committed, null);
+        } catch (ExchangeRejectedException e) {
+            return new ExchangeResult(e.status(), null, e.getMessage());
+        } catch (RuntimeException e) {
+            logger.log(Level.SEVERE, "Failed to commit replacement move journal=" + journalId, e);
+            return disputeAfterFailure(journalId, "Replacement move storage failure: " + e.getMessage());
+        }
+    }
+
+    public ExchangeResult beginReplacementWithdraw(UUID pendingDepositJournalId, UUID playerId,
+                                                   UUID expectedExistingId) {
+        Objects.requireNonNull(pendingDepositJournalId, "pendingDepositJournalId");
+        Objects.requireNonNull(playerId, "playerId");
+        Objects.requireNonNull(expectedExistingId, "expectedExistingId");
+        try {
+            JournalEntry operation = repository.beginReplacementWithdraw(pendingDepositJournalId, playerId,
+                    expectedExistingId);
+            library.refresh(operation.centerId());
+            notifyLibraryChanged(operation.centerId());
+            return new ExchangeResult(ExchangeStatus.OK, operation, null);
+        } catch (ExchangeRejectedException e) {
+            return new ExchangeResult(e.status(), null, e.getMessage());
+        } catch (RuntimeException e) {
+            logger.log(Level.SEVERE, "Failed to begin replacement withdrawal pending="
+                    + pendingDepositJournalId, e);
+            return new ExchangeResult(ExchangeStatus.FAILED, null, e.getMessage());
+        }
+    }
+
+    public ExchangeResult rollbackReplacementWithdraw(UUID withdrawJournalId, String reason) {
+        Objects.requireNonNull(withdrawJournalId, "withdrawJournalId");
+        try {
+            JournalEntry rolledBack = repository.rollbackReplacementWithdraw(withdrawJournalId, reason);
+            library.refresh(rolledBack.centerId());
+            notifyLibraryChanged(rolledBack.centerId());
+            return new ExchangeResult(ExchangeStatus.OK, rolledBack, null);
+        } catch (ExchangeRejectedException e) {
+            return disputeAfterFailure(withdrawJournalId, "Replacement withdrawal rollback failed: "
+                    + e.getMessage());
+        } catch (RuntimeException e) {
+            logger.log(Level.SEVERE, "Failed to roll back replacement withdrawal journal="
+                    + withdrawJournalId, e);
+            return disputeAfterFailure(withdrawJournalId,
+                    "Replacement withdrawal rollback storage failure: " + e.getMessage());
+        }
+    }
+
+    public ExchangeResult completeReplacementExtraction(UUID pendingDepositJournalId, UUID withdrawJournalId) {
+        Objects.requireNonNull(pendingDepositJournalId, "pendingDepositJournalId");
+        Objects.requireNonNull(withdrawJournalId, "withdrawJournalId");
+        try {
+            JournalEntry committed = repository.completeReplacementExtraction(pendingDepositJournalId,
+                    withdrawJournalId);
+            library.refresh(committed.centerId());
+            notifyLibraryChanged(committed.centerId());
+            return new ExchangeResult(ExchangeStatus.OK, committed, null);
+        } catch (ExchangeRejectedException e) {
+            return new ExchangeResult(e.status(), null, e.getMessage());
+        } catch (RuntimeException e) {
+            logger.log(Level.SEVERE, "Failed to complete replacement extraction pending="
+                    + pendingDepositJournalId + " withdraw=" + withdrawJournalId, e);
+            disputeOperation(pendingDepositJournalId, "Replacement extraction storage failure");
+            return disputeOperation(withdrawJournalId, "Replacement extraction storage failure");
+        }
+    }
+
+    public ExchangeResult prepareExchange(UUID centerId, UUID playerId, int slot, byte[] incomingData,
+                                          UUID expectedOutgoingId) {
+        Objects.requireNonNull(centerId, "centerId");
+        Objects.requireNonNull(playerId, "playerId");
+        Objects.requireNonNull(incomingData, "incomingData");
+        Objects.requireNonNull(expectedOutgoingId, "expectedOutgoingId");
+        if (!library.isMutable(centerId)) {
+            return new ExchangeResult(ExchangeStatus.REJECTED_CENTER_NOT_READY, null,
+                    "Music center is not ready: " + centerId);
+        }
+        UUID incomingItemId = UUID.randomUUID();
+        try {
+            JournalEntry operation = repository.prepareExchange(centerId, playerId, slot, incomingData,
+                    incomingItemId, expectedOutgoingId);
+            library.refresh(centerId);
+            notifyLibraryChanged(centerId);
+            return new ExchangeResult(ExchangeStatus.OK, operation, null);
+        } catch (ExchangeRejectedException e) {
+            return new ExchangeResult(e.status(), null, e.getMessage());
+        } catch (RuntimeException e) {
+            logger.log(Level.SEVERE, "Failed to prepare exchange center=" + centerId
+                    + " player=" + playerId + " slot=" + slot, e);
+            return new ExchangeResult(ExchangeStatus.FAILED, null, e.getMessage());
+        }
+    }
+
+    public ExchangeResult commitExchange(UUID journalId, UUID outgoingId) {
+        Objects.requireNonNull(journalId, "journalId");
+        Objects.requireNonNull(outgoingId, "outgoingId");
+        try {
+            JournalEntry committed = repository.completeExchange(journalId, outgoingId);
+            library.refresh(committed.centerId());
+            notifyLibraryChanged(committed.centerId());
+            return new ExchangeResult(ExchangeStatus.OK, committed, null);
+        } catch (ExchangeRejectedException e) {
+            return new ExchangeResult(e.status(), null, e.getMessage());
+        } catch (RuntimeException e) {
+            logger.log(Level.SEVERE, "Failed to commit exchange journal=" + journalId, e);
+            return disputeAfterFailure(journalId, "Exchange storage failure: " + e.getMessage());
+        }
+    }
+
+    public ExchangeResult rollbackExchange(UUID journalId, UUID outgoingId, String reason) {
+        Objects.requireNonNull(journalId, "journalId");
+        Objects.requireNonNull(outgoingId, "outgoingId");
+        try {
+            JournalEntry rolledBack = repository.rollbackExchange(journalId, outgoingId, reason);
+            library.refresh(rolledBack.centerId());
+            notifyLibraryChanged(rolledBack.centerId());
+            return new ExchangeResult(ExchangeStatus.OK, rolledBack, null);
+        } catch (ExchangeRejectedException e) {
+            return disputeAfterFailure(journalId, "Exchange rollback failed: " + e.getMessage());
+        } catch (RuntimeException e) {
+            logger.log(Level.SEVERE, "Failed to roll back exchange journal=" + journalId, e);
+            return disputeAfterFailure(journalId, "Exchange rollback storage failure: " + e.getMessage());
+        }
+    }
+
     public ExchangeResult beginWithdraw(UUID centerId, UUID playerId, int slot) {
         if (!library.isMutable(centerId)) {
             return new ExchangeResult(ExchangeStatus.REJECTED_CENTER_NOT_READY, null,

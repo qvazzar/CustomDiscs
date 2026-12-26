@@ -10,6 +10,8 @@ import me.Navoei.customdiscsplugin.musiccenter.CenterStatus;
 import me.Navoei.customdiscsplugin.musiccenter.DiscRecord;
 import me.Navoei.customdiscsplugin.musiccenter.ExchangeResult;
 import me.Navoei.customdiscsplugin.musiccenter.ExchangeStatus;
+import me.Navoei.customdiscsplugin.musiccenter.JournalEntry;
+import me.Navoei.customdiscsplugin.musiccenter.JournalState;
 import me.Navoei.customdiscsplugin.musiccenter.MusicCenterLibrary;
 import me.Navoei.customdiscsplugin.musiccenter.MusicCenterRepository;
 import me.Navoei.customdiscsplugin.musiccenter.RepeatMode;
@@ -20,12 +22,16 @@ import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 
 import org.bukkit.Location;
+import org.bukkit.Server;
 import org.bukkit.Material;
 import org.bukkit.World;
+import org.bukkit.entity.Item;
 import org.bukkit.entity.Player;
 import org.bukkit.event.inventory.ClickType;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
+import org.bukkit.event.inventory.InventoryDragEvent;
+import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryView;
 import org.bukkit.inventory.ItemStack;
@@ -35,37 +41,60 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * Owns virtual music center menus: rendering, access checks, stale-state rejection and item movement through the
- * confirmed exchange service. All inventory and player mutations happen on the game thread.
+ * Owns virtual music center menus: rendering, access checks, stale-state rejection and real cursor item movement
+ * through the confirmed exchange service. All inventory, cursor and player mutations happen on the game thread;
+ * SQLite work runs on the manager's serialized database thread.
  */
 public final class MusicCenterMenuManager {
 
     private static final int PLAYER_STORAGE_SLOTS = 36;
+    private static final int HOTBAR_SLOTS = 9;
 
     private final CustomDiscs plugin;
     private final MusicCenterManager manager;
     private final MusicCenterLibrary library;
     private final MusicCenterPlaybackManager playback;
     private final Logger logger;
+    private final Function<UUID, Player> playerLookup;
     private final Map<UUID, MusicCenterMenu> menusByPlayer = new ConcurrentHashMap<>();
+    private final Map<UUID, Map<Integer, HeldSlot>> reservations = new HashMap<>();
+    private final Map<UUID, Map<Integer, OperationClaim>> operations = new HashMap<>();
+    private final Map<UUID, DeferredPendingReturn> deferredDeathReturns = new HashMap<>();
 
     public MusicCenterMenuManager(CustomDiscs plugin, MusicCenterManager manager, Logger logger) {
-        this.plugin = Objects.requireNonNull(plugin, "plugin");
+        this(Objects.requireNonNull(plugin, "plugin"), manager, logger, uuid -> {
+            Server server = plugin.getServer();
+            return server == null ? null : server.getPlayer(uuid);
+        });
+    }
+
+    MusicCenterMenuManager(CustomDiscs plugin, MusicCenterManager manager, Logger logger,
+                           Function<UUID, Player> playerLookup) {
+        this.plugin = plugin;
         this.manager = Objects.requireNonNull(manager, "manager");
         this.library = manager.library();
         this.playback = manager.playbackManager();
         this.logger = Objects.requireNonNull(logger, "logger");
+        this.playerLookup = Objects.requireNonNull(playerLookup, "playerLookup");
+    }
+
+    MusicCenterMenuManager(MusicCenterManager manager, Logger logger, Function<UUID, Player> playerLookup) {
+        this(null, manager, logger, playerLookup);
     }
 
     public void open(Player player, UUID centerId) {
@@ -79,10 +108,7 @@ public final class MusicCenterMenuManager {
         }
         MusicCenterMenu existing = menusByPlayer.remove(player.getUniqueId());
         if (existing != null) {
-            existing.markClosed();
-            if (player.getOpenInventory().getTopInventory().getHolder() == existing) {
-                player.closeInventory();
-            }
+            detachSession(player, existing, true);
         }
         World world = plugin.getServer().getWorld(session.position().worldId());
         if (world == null) {
@@ -157,6 +183,20 @@ public final class MusicCenterMenuManager {
 
     public void closeAll() {
         closeMenus(new ArrayList<>(menusByPlayer.values()));
+        if (!deferredDeathReturns.isEmpty()) {
+            List<Map.Entry<UUID, DeferredPendingReturn>> entries =
+                    new ArrayList<>(deferredDeathReturns.entrySet());
+            deferredDeathReturns.clear();
+            for (Map.Entry<UUID, DeferredPendingReturn> entry : entries) {
+                Player player = playerLookup.apply(entry.getKey());
+                if (player != null && isCurrentPlayer(player)) {
+                    resolveDeferredPendingReturn(player, entry.getValue());
+                } else {
+                    submitDisputePendingJournal(entry.getValue().journalId(),
+                            entry.getValue().reason() + ": player unavailable during shutdown");
+                }
+            }
+        }
     }
 
     public void handleClose(Player player, MusicCenterMenu menu) {
@@ -166,8 +206,7 @@ public final class MusicCenterMenuManager {
         if (menusByPlayer.get(player.getUniqueId()) == menu) {
             menusByPlayer.remove(player.getUniqueId());
         }
-        menu.markClosed();
-        menu.clearSelection();
+        detachSession(player, menu, false);
     }
 
     public void handleQuit(Player player) {
@@ -176,8 +215,126 @@ public final class MusicCenterMenuManager {
         }
         MusicCenterMenu menu = menusByPlayer.remove(player.getUniqueId());
         if (menu != null) {
-            menu.markClosed();
-            menu.clearSelection();
+            detachSession(player, menu, false);
+        }
+        DeferredPendingReturn deferred = deferredDeathReturns.remove(player.getUniqueId());
+        if (deferred != null) {
+            resolveDeferredPendingReturn(player, deferred);
+        }
+    }
+
+    public void handleDeath(Player player) {
+        if (player == null) {
+            return;
+        }
+        MusicCenterMenu menu = menusByPlayer.remove(player.getUniqueId());
+        if (menu == null) {
+            return;
+        }
+        menu.markClosed();
+        menu.setDeathDeferred(true);
+        if (menu.isBusy() && menu.pendingInsert() != null) {
+            clearManagedCursor(player, menu);
+        } else {
+            finishDeathDetachedSession(player, menu);
+        }
+        if (player.getOpenInventory().getTopInventory().getHolder() == menu) {
+            player.closeInventory();
+        }
+    }
+
+    public void handleDeathCancelled(Player player) {
+        if (player == null) {
+            return;
+        }
+        MusicCenterMenu menu = menusByPlayer.remove(player.getUniqueId());
+        if (menu != null) {
+            detachSession(player, menu, true);
+        }
+        DeferredPendingReturn deferred = deferredDeathReturns.remove(player.getUniqueId());
+        if (deferred != null) {
+            resolveDeferredPendingReturn(player, deferred);
+        }
+    }
+
+    public void handleRespawn(Player player) {
+        if (player == null) {
+            return;
+        }
+        DeferredPendingReturn deferred = deferredDeathReturns.remove(player.getUniqueId());
+        if (deferred != null) {
+            resolveDeferredPendingReturn(player, deferred);
+        }
+    }
+
+    private void finishDeathDetachedSession(Player player, MusicCenterMenu menu) {
+        MusicCenterMenu.HeldDisc held = menu.heldDisc();
+        MusicCenterMenu.PendingInsert pending = menu.pendingInsert();
+        clearManagedCursor(player, menu);
+        if (held != null) {
+            removeReservation(menu.centerId(), held.slot(), menu.viewerId(), held.discId());
+        }
+        menu.setCursorManaged(false);
+        menu.clearHeldDisc();
+        menu.clearPendingInsert();
+        if (pending != null) {
+            deferPendingForRespawn(menu.viewerId(), pending, "Death interrupted pending swap");
+        }
+        refreshCenter(menu.centerId());
+    }
+
+    private void deferPendingForRespawn(UUID playerId, MusicCenterMenu.PendingInsert pending, String reason) {
+        DeferredPendingReturn next = new DeferredPendingReturn(pending.journalId(), pending.itemData(), reason);
+        DeferredPendingReturn previous = deferredDeathReturns.put(playerId, next);
+        if (previous != null && !previous.journalId().equals(next.journalId())) {
+            submitDisputePendingJournal(previous.journalId(),
+                    "Replaced deferred pending return after another death");
+        }
+    }
+
+    private void resolveDeferredPendingReturn(Player player, DeferredPendingReturn deferred) {
+        if (!isCurrentPlayer(player)) {
+            submitDisputePendingJournal(deferred.journalId(),
+                    deferred.reason() + ": player identity changed before return");
+            return;
+        }
+        boolean confirmed = deliverPendingItemConfirmed(player, deferred.itemData());
+        if (confirmed) {
+            submitAbortPendingJournal(deferred.journalId(), deferred.reason());
+        } else {
+            submitDisputePendingJournal(deferred.journalId(),
+                    deferred.reason() + ": pending item return was not confirmed");
+        }
+    }
+
+    public void handleManagedDrop(Player player, MusicCenterMenu menu, PlayerDropItemEvent event) {
+        if (player == null || menu == null || event == null) {
+            return;
+        }
+        MusicCenterMenu.HeldDisc held = menu.heldDisc();
+        if (held == null) {
+            return;
+        }
+        ItemStack dropped = event.getItemDrop().getItemStack();
+        if (!matchesAny(dropped, held.itemData())) {
+            return;
+        }
+        event.setCancelled(true);
+        if (menu.isBusy() || menu.isClosed()) {
+            return;
+        }
+        if (!ensureCenterAndAccess(player, menu, menu.centerLocation())) {
+            return;
+        }
+        CenterSession session = requireFreshSession(player, menu);
+        if (session == null) {
+            return;
+        }
+        MusicCenterMenu.PendingInsert pending = menu.pendingInsert();
+        if (pending != null) {
+            startDropPendingSwap(player, menu, held, pending);
+        } else {
+            startDropReservedDisc(player, menu, held);
         }
     }
 
@@ -189,68 +346,331 @@ public final class MusicCenterMenuManager {
         if (!(view.getTopInventory().getHolder() instanceof MusicCenterMenu menu)) {
             return;
         }
-        event.setCancelled(true);
         if (!(event.getWhoClicked() instanceof Player player)) {
+            event.setCancelled(true);
             return;
         }
-        if (!menu.viewerId().equals(player.getUniqueId()) || menu.isClosed()) {
+        if (!menu.viewerId().equals(player.getUniqueId()) || menu.isClosed()
+                || menusByPlayer.get(player.getUniqueId()) != menu
+                || player.getOpenInventory().getTopInventory().getHolder() != menu) {
+            event.setCancelled(true);
             return;
         }
-        if (menusByPlayer.get(player.getUniqueId()) != menu) {
+        if (!ensureCenterAndAccess(player, menu, menu.centerLocation())) {
+            event.setCancelled(true);
             return;
         }
-        ItemStack cursor = event.getCursor();
-        if (cursor != null && !cursor.getType().isAir()) {
+        if (menu.isBusy()) {
+            event.setCancelled(true);
+            sendMessage(player, Lang.MUSIC_CENTER_BUSY);
             return;
         }
-        Inventory clicked = event.getClickedInventory();
-        if (clicked == null) {
+        CenterSession session = requireFreshSession(player, menu);
+        if (session == null) {
+            event.setCancelled(true);
             return;
         }
-        Location centerLocation = menu.centerLocation();
-        if (!ensureCenterAndAccess(player, menu, centerLocation)) {
+        int rawSlot = event.getRawSlot();
+        if (rawSlot < 0) {
+            event.setCancelled(true);
             return;
         }
+        if (rawSlot < MusicCenterMenu.MENU_SIZE) {
+            event.setCancelled(true);
+            handleTopClick(event, player, menu, session, rawSlot);
+            return;
+        }
+        handleBottomClick(event, player, menu, session, view);
+    }
+
+    public void handleDrag(InventoryDragEvent event) {
+        InventoryView view = event.getView();
+        if (!(view.getTopInventory().getHolder() instanceof MusicCenterMenu menu)) {
+            return;
+        }
+        if (!(event.getWhoClicked() instanceof Player player)) {
+            event.setCancelled(true);
+            return;
+        }
+        if (!ensureCenterAndAccess(player, menu, menu.centerLocation())) {
+            event.setCancelled(true);
+            return;
+        }
+        if (menu.isBusy() || menu.heldDisc() != null || menu.isClosed()) {
+            event.setCancelled(true);
+            return;
+        }
+        for (int rawSlot : event.getRawSlots()) {
+            if (rawSlot >= 0 && rawSlot < MusicCenterMenu.MENU_SIZE) {
+                event.setCancelled(true);
+                return;
+            }
+        }
+        if (requireFreshSession(player, menu) == null) {
+            event.setCancelled(true);
+        }
+    }
+
+    private void handleTopClick(InventoryClickEvent event, Player player, MusicCenterMenu menu,
+                                CenterSession session, int slot) {
         ClickType click = event.getClick();
-        if (clicked.equals(view.getTopInventory())) {
-            int slot = event.getSlot();
-            if (slot >= MusicCenterMenu.LIBRARY_START && slot < MusicCenterMenu.LIBRARY_END) {
-                handleLibraryClick(player, menu, slot, click);
-            } else if (MusicCenterMenu.isControlSlot(slot)) {
-                if (click == ClickType.LEFT || click == ClickType.RIGHT) {
-                    handleControlClick(player, menu, slot);
+        if (MusicCenterMenu.isControlSlot(slot)) {
+            if (click != ClickType.LEFT && click != ClickType.RIGHT) {
+                return;
+            }
+            ItemStack cursor = safeCursor(player);
+            if (!isEmpty(cursor) || menu.heldDisc() != null || menu.pendingInsert() != null) {
+                return;
+            }
+            handleControlClick(player, menu, session, slot);
+            return;
+        }
+        if (!MusicCenterMenu.isLibrarySlot(slot)) {
+            return;
+        }
+        UUID playerId = player.getUniqueId();
+        if (isSlotLockedByOther(menu.centerId(), slot, playerId)) {
+            sendMessage(player, Lang.MUSIC_CENTER_SLOT_OCCUPIED);
+            return;
+        }
+        DiscRecord targetDisc = discAt(session, slot);
+        ItemStack cursor = safeCursor(player);
+        MusicCenterMenu.HeldDisc held = menu.heldDisc();
+        if (held != null) {
+            if (!matchesAny(cursor, held.itemData())) {
+                recoverLostManagedCursor(player, menu);
+                return;
+            }
+            handleManagedCursorTop(player, menu, session, slot, click, targetDisc, held);
+            return;
+        }
+        if (click == ClickType.LEFT || click == ClickType.RIGHT) {
+            if (isEmpty(cursor)) {
+                if (targetDisc == null) {
+                    return;
                 }
+                if (click == ClickType.LEFT) {
+                    takeDiscToCursor(player, menu, slot, targetDisc);
+                } else {
+                    handleLibraryRight(player, menu, session, slot, targetDisc);
+                }
+                return;
+            }
+            if (click == ClickType.RIGHT) {
+                if (targetDisc != null) {
+                    sendMessage(player, Lang.MUSIC_CENTER_TARGET_OCCUPIED);
+                    return;
+                }
+                if (!isSingleSupportedDisc(cursor)) {
+                    sendMessage(player, Lang.MUSIC_CENTER_NOT_A_DISC);
+                    return;
+                }
+                startCursorDeposit(player, menu, session, slot);
+                return;
+            }
+            if (targetDisc == null) {
+                if (!isSingleSupportedDisc(cursor)) {
+                    sendMessage(player, Lang.MUSIC_CENTER_NOT_A_DISC);
+                    return;
+                }
+                startCursorDeposit(player, menu, session, slot);
+                return;
+            }
+            if (!isSingleSupportedDisc(cursor)) {
+                sendMessage(player, Lang.MUSIC_CENTER_NOT_A_DISC);
+                return;
+            }
+            startPendingSwap(player, menu, session, slot, targetDisc, cursor);
+            return;
+        }
+        if (click == ClickType.SHIFT_LEFT || click == ClickType.SHIFT_RIGHT) {
+            if (!isEmpty(cursor) || targetDisc == null) {
+                return;
+            }
+            startShiftWithdraw(player, menu, session, slot, targetDisc);
+            return;
+        }
+        if (click == ClickType.NUMBER_KEY) {
+            if (!isEmpty(cursor) || targetDisc == null) {
+                return;
+            }
+            startNumberKeyExchange(player, menu, session, slot, targetDisc, event.getHotbarButton());
+            return;
+        }
+        if (click == ClickType.DROP || click == ClickType.CONTROL_DROP) {
+            if (!isEmpty(cursor) || targetDisc == null) {
+                return;
+            }
+            startDropCenterDisc(player, menu, session, slot, targetDisc);
+        }
+    }
+
+    private void handleManagedCursorTop(Player player, MusicCenterMenu menu, CenterSession session,
+                                        int slot, ClickType click, DiscRecord targetDisc,
+                                        MusicCenterMenu.HeldDisc held) {
+        MusicCenterMenu.PendingInsert pending = menu.pendingInsert();
+        if (held.slot() == slot) {
+            if (click != ClickType.LEFT && click != ClickType.RIGHT) {
+                return;
+            }
+            if (pending != null) {
+                cancelPendingSwap(player, menu, held, pending);
+            } else {
+                returnHeldDisc(player, menu, held);
             }
             return;
         }
-        if (clicked.equals(view.getBottomInventory())) {
-            int slot = event.getSlot();
+        if (pending != null) {
+            if (click != ClickType.LEFT && click != ClickType.RIGHT) {
+                return;
+            }
+            if (targetDisc != null) {
+                sendMessage(player, Lang.MUSIC_CENTER_TARGET_OCCUPIED);
+                return;
+            }
+            startPendingMove(player, menu, session, held, pending, slot);
+            return;
+        }
+        if (click != ClickType.LEFT && click != ClickType.RIGHT) {
+            return;
+        }
+        if (click == ClickType.RIGHT && targetDisc != null) {
+            sendMessage(player, Lang.MUSIC_CENTER_TARGET_OCCUPIED);
+            return;
+        }
+        startMoveReservedDisc(player, menu, session, held, slot, targetDisc);
+    }
+
+    private void handleBottomClick(InventoryClickEvent event, Player player, MusicCenterMenu menu,
+                                   CenterSession session, InventoryView view) {
+        ClickType click = event.getClick();
+        int slot = event.getSlot();
+        MusicCenterMenu.HeldDisc held = menu.heldDisc();
+        if (held != null) {
+            ItemStack cursor = safeCursor(player);
+            if (!matchesAny(cursor, held.itemData())) {
+                event.setCancelled(true);
+                recoverLostManagedCursor(player, menu);
+                return;
+            }
+            if (click == ClickType.LEFT || click == ClickType.RIGHT) {
+                event.setCancelled(true);
+                if (slot < 0 || slot >= PLAYER_STORAGE_SLOTS) {
+                    return;
+                }
+                ItemStack target = player.getInventory().getItem(slot);
+                if (click == ClickType.RIGHT && !isEmpty(target)) {
+                    sendMessage(player, Lang.MUSIC_CENTER_TARGET_OCCUPIED);
+                    return;
+                }
+                MusicCenterMenu.PendingInsert pending = menu.pendingInsert();
+                if (pending != null) {
+                    startExtractPendingSwap(player, menu, held, pending, slot, target);
+                } else {
+                    startWithdrawReservedToSlot(player, menu, held, slot, target);
+                }
+                return;
+            }
+            if (click == ClickType.SHIFT_LEFT || click == ClickType.SHIFT_RIGHT
+                    || click == ClickType.DOUBLE_CLICK) {
+                event.setCancelled(true);
+                if (click != ClickType.DOUBLE_CLICK) {
+                    sendMessage(player, Lang.MUSIC_CENTER_INVALID_ACTION);
+                }
+                return;
+            }
+            if (click == ClickType.NUMBER_KEY || click == ClickType.DROP
+                    || click == ClickType.CONTROL_DROP || click == ClickType.SWAP_OFFHAND) {
+                return;
+            }
+            event.setCancelled(true);
+            return;
+        }
+        if (click == ClickType.SHIFT_LEFT || click == ClickType.SHIFT_RIGHT) {
+            event.setCancelled(true);
             if (slot < 0 || slot >= PLAYER_STORAGE_SLOTS) {
                 return;
             }
-            handlePlayerClick(player, menu, slot, click);
+            ItemStack stack = player.getInventory().getItem(slot);
+            if (MusicCenterDiscEligibility.isSupportedDisc(stack)) {
+                if (stack.getAmount() != 1) {
+                    sendMessage(player, Lang.MUSIC_CENTER_NOT_A_DISC);
+                    return;
+                }
+                startShiftDepositFromBottom(player, menu, session, slot);
+            } else {
+                quickMoveBottom(player, slot);
+            }
+            return;
+        }
+        if (click == ClickType.DOUBLE_CLICK) {
+            if (doubleClickTouchesTop(view, player, slot)) {
+                event.setCancelled(true);
+            }
+            return;
+        }
+        if (click == ClickType.CREATIVE) {
+            event.setCancelled(true);
         }
     }
 
-    private void handleLibraryClick(Player player, MusicCenterMenu menu, int slot, ClickType click) {
-        if (click == ClickType.SHIFT_LEFT) {
-            handleLibraryShiftWithdraw(player, menu, slot);
-        } else if (click == ClickType.LEFT) {
-            handleLibraryLeft(player, menu, slot);
-        } else if (click == ClickType.RIGHT) {
-            handleLibraryRight(player, menu, slot);
+    private boolean doubleClickTouchesTop(InventoryView view, Player player, int slot) {
+        Set<Material> topMaterials = new HashSet<>();
+        Inventory top = view.getTopInventory();
+        for (int i = 0; i < top.getSize(); i++) {
+            ItemStack item = top.getItem(i);
+            if (item != null && !item.getType().isAir()) {
+                topMaterials.add(item.getType());
+            }
+        }
+        ItemStack cursor = safeCursor(player);
+        if (!isEmpty(cursor) && topMaterials.contains(cursor.getType())) {
+            return true;
+        }
+        if (slot >= 0 && slot < PLAYER_STORAGE_SLOTS) {
+            ItemStack clicked = player.getInventory().getItem(slot);
+            return clicked != null && topMaterials.contains(clicked.getType());
+        }
+        return false;
+    }
+
+    private void quickMoveBottom(Player player, int slot) {
+        ItemStack source = player.getInventory().getItem(slot);
+        if (isEmpty(source)) {
+            return;
+        }
+        int destStart = slot <= 8 ? 9 : 0;
+        int destEnd = slot <= 8 ? PLAYER_STORAGE_SLOTS : HOTBAR_SLOTS;
+        ItemStack remaining = source.clone();
+        int maxStack = remaining.getMaxStackSize();
+        for (int i = destStart; i < destEnd && remaining.getAmount() > 0; i++) {
+            ItemStack dest = player.getInventory().getItem(i);
+            if (!isEmpty(dest) && dest.isSimilar(remaining) && dest.getAmount() < maxStack) {
+                int move = Math.min(remaining.getAmount(), maxStack - dest.getAmount());
+                dest.setAmount(dest.getAmount() + move);
+                remaining.setAmount(remaining.getAmount() - move);
+                player.getInventory().setItem(i, dest);
+            }
+        }
+        if (remaining.getAmount() > 0) {
+            for (int i = destStart; i < destEnd; i++) {
+                ItemStack dest = player.getInventory().getItem(i);
+                if (isEmpty(dest)) {
+                    player.getInventory().setItem(i, remaining.clone());
+                    remaining.setAmount(0);
+                    break;
+                }
+            }
+        }
+        if (remaining.getAmount() <= 0) {
+            player.getInventory().setItem(slot, null);
+        } else if (remaining.getAmount() != source.getAmount()) {
+            player.getInventory().setItem(slot, remaining);
         }
     }
 
-    private void handleLibraryRight(Player player, MusicCenterMenu menu, int slot) {
-        CenterSession session = requireFreshSession(player, menu);
-        if (session == null) {
-            return;
-        }
-        DiscRecord disc = discAt(session, slot);
-        if (disc == null) {
-            return;
-        }
+    private void handleLibraryRight(Player player, MusicCenterMenu menu, CenterSession session, int slot,
+                                    DiscRecord disc) {
         if (!matchesRendered(menu, slot, disc.id())) {
             render(menu, player, session);
             sendMessage(player, Lang.MUSIC_CENTER_STALE);
@@ -259,243 +679,791 @@ public final class MusicCenterMenuManager {
         Optional<UUID> selected = playback.selectDisc(menu.centerId(), disc.id());
         if (selected.isEmpty()) {
             sendMessage(player, Lang.MUSIC_CENTER_DISC_NOT_FOUND);
-            render(menu, player, session);
+            refreshCenter(menu.centerId());
             return;
         }
         refreshCenter(menu.centerId());
     }
 
-    private void handleLibraryShiftWithdraw(Player player, MusicCenterMenu menu, int slot) {
-        CenterSession session = requireFreshSession(player, menu);
-        if (session == null) {
+    private void takeDiscToCursor(Player player, MusicCenterMenu menu, int slot, DiscRecord disc) {
+        ItemStack item;
+        try {
+            item = MusicCenterItemCodec.deserialize(disc.itemData());
+            if (item == null || item.getType().isAir() || item.getAmount() != 1) {
+                throw new IllegalArgumentException("Invalid stored disc");
+            }
+        } catch (RuntimeException e) {
+            logger.log(Level.WARNING, "Failed to take music center disc center=" + menu.centerId()
+                    + " slot=" + slot, e);
+            sendMessage(player, Lang.MUSIC_CENTER_ACTION_FAILED);
             return;
         }
-        DiscRecord disc = discAt(session, slot);
-        if (disc == null) {
+        menu.setHeldDisc(new MusicCenterMenu.HeldDisc(slot, disc.id(), disc.itemData()));
+        putReservation(menu.centerId(), slot, new HeldSlot(menu.viewerId(), disc.id()));
+        player.setItemOnCursor(item);
+        menu.setCursorManaged(true);
+        refreshCenter(menu.centerId());
+    }
+
+    private void returnHeldDisc(Player player, MusicCenterMenu menu, MusicCenterMenu.HeldDisc held) {
+        clearManagedCursor(player, menu);
+        removeReservation(menu.centerId(), held.slot(), menu.viewerId(), held.discId());
+        menu.clearHeldDisc();
+        menu.clearPendingInsert();
+        refreshCenter(menu.centerId());
+    }
+
+    private void recoverLostManagedCursor(Player player, MusicCenterMenu menu) {
+        MusicCenterMenu.HeldDisc held = menu.heldDisc();
+        MusicCenterMenu.PendingInsert pending = menu.pendingInsert();
+        menu.setCursorManaged(false);
+        if (held != null) {
+            removeReservation(menu.centerId(), held.slot(), menu.viewerId(), held.discId());
+        }
+        menu.clearHeldDisc();
+        menu.clearPendingInsert();
+        sendMessage(player, Lang.MUSIC_CENTER_ACTION_FAILED);
+        if (pending != null) {
+            resolveLostPendingJournal(player, menu, pending);
+        } else {
+            refreshCenter(menu.centerId());
+        }
+    }
+
+    private void resolveLostPendingJournal(Player player, MusicCenterMenu menu, MusicCenterMenu.PendingInsert pending) {
+        UUID journalId = pending.journalId();
+        manager.submitDatabaseTask("query lost pending journal=" + journalId,
+                        () -> manager.repository().findJournal(journalId).map(JournalEntry::state).orElse(null))
+                .whenComplete((state, error) -> {
+                    Runnable task = () -> {
+                        if (error != null || state == null) {
+                            logger.warning("Pending replacement journal state is unknown journal=" + journalId
+                                    + " error=" + (error == null ? "missing" : error.getMessage()));
+                            submitDisputePendingJournal(journalId,
+                                    "Pending journal state unknown after lost managed cursor");
+                        } else if (state == JournalState.PREPARED) {
+                            boolean confirmed = deliverPendingItemConfirmed(player, pending.itemData());
+                            if (confirmed) {
+                                submitAbortPendingJournal(journalId, "Managed cursor was lost");
+                            } else {
+                                submitDisputePendingJournal(journalId,
+                                        "Managed cursor lost and pending item return was not confirmed");
+                            }
+                        } else if (state == JournalState.DISPUTED) {
+                            logger.warning("Pending replacement journal already disputed journal=" + journalId);
+                        } else if (state == JournalState.COMMITTED || state == JournalState.CONFIRMED) {
+                            logger.info("Pending replacement journal already confirmed journal=" + journalId);
+                        } else if (state == JournalState.ABORTED) {
+                            logger.warning("Pending replacement journal was already aborted journal=" + journalId);
+                        }
+                        refreshCenter(menu.centerId());
+                    };
+                    if (!manager.scheduleOnGameThread(menu.centerLocation(),
+                            "resolve lost pending journal " + journalId, task)) {
+                        logger.warning("Failed to schedule lost pending journal resolution journal=" + journalId);
+                    }
+                });
+    }
+
+    private void cancelPendingSwap(Player player, MusicCenterMenu menu, MusicCenterMenu.HeldDisc held,
+                                   MusicCenterMenu.PendingInsert pending) {
+        if (!menu.tryStartBusy()) {
+            sendMessage(player, Lang.MUSIC_CENTER_BUSY);
             return;
         }
-        if (!matchesRendered(menu, slot, disc.id())) {
-            render(menu, player, session);
-            sendMessage(player, Lang.MUSIC_CENTER_STALE);
+        clearManagedCursor(player, menu);
+        menu.clearHeldDisc();
+        menu.clearPendingInsert();
+        removeReservation(menu.centerId(), held.slot(), menu.viewerId(), held.discId());
+        boolean confirmed = deliverPendingItemConfirmed(player, pending.itemData());
+        String reason = "Swap cancelled";
+        Location completionLocation = menu.centerLocation();
+        Runnable completion = () -> {
+            menu.finishBusy();
+            refreshCenter(menu.centerId());
+        };
+        if (confirmed) {
+            submitAbortPendingJournal(pending.journalId(), reason, completionLocation, completion);
+        } else {
+            sendMessage(player, Lang.MUSIC_CENTER_ITEM_BLOCKED);
+            submitDisputePendingJournal(pending.journalId(), reason + ": pending item return failed",
+                    completionLocation, completion);
+        }
+        refreshCenter(menu.centerId());
+    }
+
+    private void startPendingSwap(Player player, MusicCenterMenu menu, CenterSession session, int slot,
+                                  DiscRecord targetDisc, ItemStack cursor) {
+        byte[] cursorData;
+        try {
+            cursorData = MusicCenterItemCodec.serialize(cursor);
+        } catch (RuntimeException e) {
+            logger.log(Level.WARNING, "Failed to snapshot pending swap item center=" + menu.centerId(), e);
+            sendMessage(player, Lang.MUSIC_CENTER_ACTION_FAILED);
             return;
         }
-        int freeSlot = findFreePlayerSlot(player);
-        if (freeSlot < 0) {
+        UUID playerId = player.getUniqueId();
+        if (!claimOperation(menu.centerId(), playerId, "pending swap", slot)
+                || !menu.tryStartBusy()) {
+            releaseOperationClaims(menu.centerId(), playerId, slot);
+            sendMessage(player, menu.isBusy() ? Lang.MUSIC_CENTER_BUSY : Lang.MUSIC_CENTER_SLOT_OCCUPIED);
+            return;
+        }
+        CompletableFuture<ExchangeResult> future = manager.submitDatabaseTask(
+                "prepare pending swap center=" + menu.centerId() + " slot=" + slot,
+                () -> manager.exchangeService().prepareReplacementDeposit(menu.centerId(), playerId, slot,
+                        cursorData, targetDisc.id()));
+        future.whenComplete((result, error) -> scheduleCompletion(player, menu, "pending swap", () -> {
+            if (error != null || result == null || !result.isSuccess()) {
+                menu.finishBusy();
+                releaseOperationClaims(menu.centerId(), playerId, slot);
+                reportExchangeResult(player, menu, "prepare pending swap", result, error);
+                refreshCenter(menu.centerId());
+                return;
+            }
+            JournalEntry journal = result.operation();
+            if (!isActiveSession(player, menu) || !isMenuActionAllowed(player, menu)
+                    || !player.isOnline() || !matchesAny(player.getItemOnCursor(), cursorData)) {
+                menu.finishBusy();
+                releaseOperationClaims(menu.centerId(), playerId, slot);
+                resolveUnappliedPreparedDeposit(player, journal.id(), cursorData,
+                        "Pending swap could not be applied", isActiveSession(player, menu));
+                refreshCenter(menu.centerId());
+                return;
+            }
+            ItemStack heldItem;
+            try {
+                heldItem = MusicCenterItemCodec.deserialize(targetDisc.itemData());
+                player.setItemOnCursor(heldItem);
+                player.saveData();
+            } catch (RuntimeException e) {
+                logger.log(Level.SEVERE, "Failed to apply pending swap center=" + menu.centerId()
+                        + " player=" + playerId, e);
+                try {
+                    player.setItemOnCursor(MusicCenterItemCodec.deserialize(cursorData));
+                } catch (RuntimeException ignored) {
+                    // The cursor snapshot stays in the prepared journal for reconciliation.
+                }
+                menu.finishBusy();
+                releaseOperationClaims(menu.centerId(), playerId, slot);
+                submitDisputePendingJournal(journal.id(), "Pending swap apply failed", null, null);
+                sendMessage(player, Lang.MUSIC_CENTER_ACTION_FAILED);
+                refreshCenter(menu.centerId());
+                return;
+            }
+            menu.setHeldDisc(new MusicCenterMenu.HeldDisc(slot, targetDisc.id(), targetDisc.itemData()));
+            menu.setPendingInsert(new MusicCenterMenu.PendingInsert(journal.id(), slot, cursorData));
+            putReservation(menu.centerId(), slot, new HeldSlot(playerId, targetDisc.id()));
+            menu.setCursorManaged(true);
+            menu.finishBusy();
+            releaseOperationClaims(menu.centerId(), playerId, slot);
+            refreshCenter(menu.centerId());
+        }));
+    }
+
+    private void startCursorDeposit(Player player, MusicCenterMenu menu, CenterSession session, int slot) {
+        UUID playerId = player.getUniqueId();
+        if (!claimOperation(menu.centerId(), playerId, "deposit cursor", slot)
+                || !menu.tryStartBusy()) {
+            releaseOperationClaims(menu.centerId(), playerId, slot);
+            sendMessage(player, menu.isBusy() ? Lang.MUSIC_CENTER_BUSY : Lang.MUSIC_CENTER_SLOT_OCCUPIED);
+            return;
+        }
+        CompletableFuture<ExchangeResult> future = manager.playerExchange()
+                .depositFromCursor(player, menu.centerId(), slot, menu);
+        runOperation(player, menu, "deposit cursor", future, new int[]{slot}, result -> {
+            if (result.isSuccess()) {
+                refreshCenter(menu.centerId());
+            } else {
+                refreshCenter(menu.centerId());
+            }
+        });
+    }
+
+    private void startMoveReservedDisc(Player player, MusicCenterMenu menu, CenterSession session,
+                                       MusicCenterMenu.HeldDisc held, int targetSlot, DiscRecord targetDisc) {
+        UUID playerId = player.getUniqueId();
+        int sourceSlot = held.slot();
+        if (!claimOperation(menu.centerId(), playerId, "move reserved", sourceSlot, targetSlot)
+                || !menu.tryStartBusy()) {
+            releaseOperationClaims(menu.centerId(), playerId, sourceSlot, targetSlot);
+            sendMessage(player, menu.isBusy() ? Lang.MUSIC_CENTER_BUSY : Lang.MUSIC_CENTER_SLOT_OCCUPIED);
+            return;
+        }
+        long expectedVersion = session.center().stateVersion();
+        CompletableFuture<ExchangeResult> future = manager.submitDatabaseTask(
+                "move reserved disc center=" + menu.centerId() + " source=" + sourceSlot
+                        + " target=" + targetSlot,
+                () -> manager.exchangeService().moveDisc(menu.centerId(), expectedVersion, sourceSlot, targetSlot));
+        future.whenComplete((result, error) -> scheduleCompletion(player, menu, "move reserved", () -> {
+            boolean success = error == null && result != null && result.isSuccess();
+            if (!success) {
+                menu.finishBusy();
+                releaseOperationClaims(menu.centerId(), playerId, sourceSlot, targetSlot);
+                reportExchangeResult(player, menu, "move reserved", result, error);
+                refreshCenter(menu.centerId());
+                return;
+            }
+            boolean valid = isActiveSession(player, menu) && isMenuActionAllowed(player, menu)
+                    && menu.isCursorManaged() && menu.heldDisc() != null
+                    && menu.heldDisc().slot() == sourceSlot
+                    && menu.heldDisc().discId().equals(held.discId())
+                    && matchesAny(player.getItemOnCursor(), held.itemData());
+            if (!valid) {
+                if (isActiveSession(player, menu)) {
+                    clearManagedCursor(player, menu);
+                }
+                menu.setCursorManaged(false);
+                menu.clearHeldDisc();
+                menu.clearPendingInsert();
+                removeReservation(menu.centerId(), sourceSlot, playerId, held.discId());
+                compensateReservedMove(player, menu, sourceSlot, targetSlot, playerId);
+                return;
+            }
+            try {
+                if (targetDisc != null) {
+                    ItemStack newHeld = MusicCenterItemCodec.deserialize(targetDisc.itemData());
+                    player.setItemOnCursor(newHeld);
+                    menu.setHeldDisc(new MusicCenterMenu.HeldDisc(sourceSlot, targetDisc.id(),
+                            targetDisc.itemData()));
+                    putReservation(menu.centerId(), sourceSlot,
+                            new HeldSlot(playerId, targetDisc.id()));
+                    menu.setCursorManaged(true);
+                } else {
+                    clearManagedCursor(player, menu);
+                    menu.clearHeldDisc();
+                    removeReservation(menu.centerId(), sourceSlot, playerId, held.discId());
+                }
+            } catch (RuntimeException e) {
+                logger.log(Level.SEVERE, "Failed to apply reserved move center=" + menu.centerId(), e);
+                clearManagedCursor(player, menu);
+                menu.setCursorManaged(false);
+                menu.clearHeldDisc();
+                removeReservation(menu.centerId(), sourceSlot, playerId, held.discId());
+                compensateReservedMove(player, menu, sourceSlot, targetSlot, playerId);
+                return;
+            }
+            menu.finishBusy();
+            releaseOperationClaims(menu.centerId(), playerId, sourceSlot, targetSlot);
+            reportExchangeResult(player, menu, "move reserved", result, error);
+            refreshCenter(menu.centerId());
+        }));
+    }
+
+    private void compensateReservedMove(Player player, MusicCenterMenu menu, int sourceSlot, int targetSlot,
+                                        UUID playerId) {
+        CenterSession latest = library.findById(menu.centerId()).orElse(null);
+        if (latest == null || !latest.isReady() || latest.center() == null
+                || latest.center().status() != CenterStatus.ACTIVE) {
+            menu.finishBusy();
+            releaseOperationClaims(menu.centerId(), playerId, sourceSlot, targetSlot);
+            sendMessage(player, Lang.MUSIC_CENTER_ACTION_FAILED);
+            refreshCenter(menu.centerId());
+            return;
+        }
+        long currentVersion = latest.center().stateVersion();
+        manager.submitDatabaseTask("compensate reserved move center=" + menu.centerId(),
+                        () -> manager.exchangeService().moveDisc(menu.centerId(), currentVersion,
+                                sourceSlot, targetSlot))
+                .whenComplete((compensated, error) -> {
+                    Runnable task = () -> {
+                        menu.finishBusy();
+                        releaseOperationClaims(menu.centerId(), playerId, sourceSlot, targetSlot);
+                        if (error != null || compensated == null || !compensated.isSuccess()) {
+                            logger.warning("Failed to roll back reserved move center=" + menu.centerId()
+                                    + " source=" + sourceSlot + " target=" + targetSlot
+                                    + " error=" + (error == null
+                                    ? (compensated == null ? "no result" : compensated.status())
+                                    : error.getMessage()));
+                        } else if (!menu.isClosed()) {
+                            sendMessage(player, Lang.MUSIC_CENTER_INVALID_ACTION);
+                        }
+                        refreshCenter(menu.centerId());
+                    };
+                    if (!manager.scheduleOnGameThread(menu.centerLocation(),
+                            "finish reserved move compensation", task)) {
+                        menu.finishBusy();
+                        logger.warning("Failed to schedule reserved move compensation center="
+                                + menu.centerId());
+                    }
+                });
+    }
+
+    private void startPendingMove(Player player, MusicCenterMenu menu, CenterSession session,
+                                  MusicCenterMenu.HeldDisc held, MusicCenterMenu.PendingInsert pending,
+                                  int targetSlot) {
+        UUID playerId = player.getUniqueId();
+        int sourceSlot = held.slot();
+        if (!claimOperation(menu.centerId(), playerId, "pending move", sourceSlot, targetSlot)
+                || !menu.tryStartBusy()) {
+            releaseOperationClaims(menu.centerId(), playerId, sourceSlot, targetSlot);
+            sendMessage(player, menu.isBusy() ? Lang.MUSIC_CENTER_BUSY : Lang.MUSIC_CENTER_SLOT_OCCUPIED);
+            return;
+        }
+        CompletableFuture<ExchangeResult> future = manager.playerExchange()
+                .movePendingSwap(player, menu.centerId(), sourceSlot, targetSlot, pending.journalId(),
+                        held.discId(), menu);
+        future.whenComplete((result, error) -> scheduleCompletion(player, menu, "pending move", () -> {
+            menu.finishBusy();
+            releaseOperationClaims(menu.centerId(), playerId, sourceSlot, targetSlot);
+            boolean success = isSuccessResult(result, error);
+            reportExchangeResult(player, menu, "pending move", result, error);
+            if (menu.isClosed()) {
+                finishClosedPendingOutcome(player, menu, result, error);
+                refreshCenter(menu.centerId());
+                return;
+            }
+            if (success) {
+                if (menu.isCursorManaged() && menu.heldDisc() != null
+                        && menu.heldDisc().slot() == sourceSlot
+                        && matchesAny(player.getItemOnCursor(), held.itemData())) {
+                    clearManagedCursor(player, menu);
+                } else {
+                    menu.setCursorManaged(false);
+                }
+                menu.clearHeldDisc();
+                menu.clearPendingInsert();
+                removeReservation(menu.centerId(), sourceSlot, playerId, held.discId());
+            } else if (!isRejectionResult(result, error)) {
+                if (menu.isCursorManaged() && menu.heldDisc() != null
+                        && matchesAny(player.getItemOnCursor(), held.itemData())) {
+                    clearManagedCursor(player, menu);
+                } else {
+                    menu.setCursorManaged(false);
+                }
+                menu.clearHeldDisc();
+                menu.clearPendingInsert();
+                removeReservation(menu.centerId(), sourceSlot, playerId, held.discId());
+                submitDisputePendingJournal(pending.journalId(), "Pending move outcome is uncertain");
+            }
+            refreshCenter(menu.centerId());
+        }));
+    }
+
+    private void startShiftWithdraw(Player player, MusicCenterMenu menu, CenterSession session, int slot,
+                                    DiscRecord disc) {
+        if (player.getInventory().firstEmpty() < 0) {
             sendMessage(player, Lang.MUSIC_CENTER_PLAYER_INVENTORY_FULL);
             return;
         }
-        if (menu.isBusy() || !menu.tryStartBusy()) {
-            sendMessage(player, Lang.MUSIC_CENTER_BUSY);
+        UUID playerId = player.getUniqueId();
+        if (!claimOperation(menu.centerId(), playerId, "shift withdraw", slot)
+                || !menu.tryStartBusy()) {
+            releaseOperationClaims(menu.centerId(), playerId, slot);
+            sendMessage(player, menu.isBusy() ? Lang.MUSIC_CENTER_BUSY : Lang.MUSIC_CENTER_SLOT_OCCUPIED);
             return;
         }
+        boolean wasPlayingCurrent = stopIfCurrentPlaying(menu.centerId(), disc.id());
         CompletableFuture<ExchangeResult> future = manager.playerExchange()
-                .withdrawToSlot(player, menu.centerId(), slot, freeSlot);
-        completeAsync(menu, player, "withdraw", future);
+                .withdraw(player, menu.centerId(), slot, menu);
+        future.whenComplete((result, error) -> scheduleCompletion(player, menu, "shift withdraw", () -> {
+            menu.finishBusy();
+            releaseOperationClaims(menu.centerId(), playerId, slot);
+            boolean success = error == null && result != null && result.isSuccess();
+            reportExchangeResult(player, menu, "shift withdraw", result, error);
+            if (!success && wasPlayingCurrent && result != null
+                    && result.status() != ExchangeStatus.DISPUTED) {
+                resumeDisc(menu.centerId(), disc.id());
+            }
+            refreshCenter(menu.centerId());
+        }));
     }
 
-    private void handleLibraryLeft(Player player, MusicCenterMenu menu, int slot) {
-        CenterSession session = requireFreshSession(player, menu);
-        if (session == null) {
-            return;
-        }
-        MusicCenterMenu.Selection selection = menu.selection();
-        DiscRecord targetDisc = discAt(session, slot);
-        if (selection == null) {
-            if (targetDisc == null) {
-                return;
-            }
-            if (!matchesRendered(menu, slot, targetDisc.id())) {
-                render(menu, player, session);
-                sendMessage(player, Lang.MUSIC_CENTER_STALE);
-                return;
-            }
-            menu.setSelection(new MusicCenterMenu.LibrarySelection(slot, targetDisc.id()));
-            render(menu, player, session);
-            return;
-        }
-        if (selection instanceof MusicCenterMenu.LibrarySelection librarySelection) {
-            if (librarySelection.slot() == slot) {
-                menu.clearSelection();
-                render(menu, player, session);
-                return;
-            }
-            DiscRecord sourceDisc = discAt(session, librarySelection.slot());
-            if (sourceDisc == null || !sourceDisc.id().equals(librarySelection.discId())) {
-                menu.clearSelection();
-                render(menu, player, session);
-                sendMessage(player, Lang.MUSIC_CENTER_DISC_NOT_FOUND);
-                return;
-            }
-            if (!matchesRendered(menu, librarySelection.slot(), sourceDisc.id())
-                    || !matchesRendered(menu, slot, targetDisc == null ? null : targetDisc.id())) {
-                menu.clearSelection();
-                render(menu, player, session);
-                sendMessage(player, Lang.MUSIC_CENTER_STALE);
-                return;
-            }
-            if (menu.isBusy() || !menu.tryStartBusy()) {
-                sendMessage(player, Lang.MUSIC_CENTER_BUSY);
-                return;
-            }
-            long expectedVersion = menu.renderedVersion();
-            menu.clearSelection();
-            CompletableFuture<ExchangeResult> future = manager.submitDatabaseTask(
-                    "move music center disc center=" + menu.centerId(),
-                    () -> manager.exchangeService().moveDisc(menu.centerId(), expectedVersion,
-                            librarySelection.slot(), slot));
-            completeAsync(menu, player, "move", future);
-            return;
-        }
-        if (selection instanceof MusicCenterMenu.PlayerSelection playerSelection) {
-            if (targetDisc != null) {
-                sendMessage(player, Lang.MUSIC_CENTER_TARGET_OCCUPIED);
-                return;
-            }
-            if (!matchesPlayerSelection(player, playerSelection)) {
-                menu.clearSelection();
-                render(menu, player, session);
-                sendMessage(player, Lang.MUSIC_CENTER_DISC_NOT_FOUND);
-                return;
-            }
-            if (!matchesRendered(menu, slot, null)) {
-                menu.clearSelection();
-                render(menu, player, session);
-                sendMessage(player, Lang.MUSIC_CENTER_STALE);
-                return;
-            }
-            ItemStack sourceStack = player.getInventory().getItem(playerSelection.slot());
-            if (!MusicCenterDiscEligibility.isSupportedDisc(sourceStack) || sourceStack.getAmount() != 1) {
-                menu.clearSelection();
-                render(menu, player, session);
-                sendMessage(player, Lang.MUSIC_CENTER_NOT_A_DISC);
-                return;
-            }
-            if (menu.isBusy() || !menu.tryStartBusy()) {
-                sendMessage(player, Lang.MUSIC_CENTER_BUSY);
-                return;
-            }
-            menu.clearSelection();
-            CompletableFuture<ExchangeResult> future = manager.playerExchange()
-                    .deposit(player, menu.centerId(), playerSelection.slot(), slot);
-            completeAsync(menu, player, "deposit", future);
-        }
-    }
-
-    private void handlePlayerClick(Player player, MusicCenterMenu menu, int slot, ClickType click) {
-        if (click == ClickType.SHIFT_LEFT) {
-            handlePlayerShiftDeposit(player, menu, slot);
-        } else if (click == ClickType.LEFT) {
-            handlePlayerLeft(player, menu, slot);
-        }
-    }
-
-    private void handlePlayerShiftDeposit(Player player, MusicCenterMenu menu, int slot) {
-        CenterSession session = requireFreshSession(player, menu);
-        if (session == null) {
-            return;
-        }
-        ItemStack stack = player.getInventory().getItem(slot);
-        if (!MusicCenterDiscEligibility.isSupportedDisc(stack)) {
-            return;
-        }
-        if (stack.getAmount() != 1) {
-            sendMessage(player, Lang.MUSIC_CENTER_NOT_A_DISC);
-            return;
-        }
-        int freeCenterSlot = findFreeLibrarySlot(session);
-        if (freeCenterSlot < 0) {
+    private void startShiftDepositFromBottom(Player player, MusicCenterMenu menu, CenterSession session,
+                                             int playerSlot) {
+        int freeSlot = findFreeLibrarySlot(menu.centerId(), session);
+        if (freeSlot < 0) {
             sendMessage(player, Lang.MUSIC_CENTER_LIBRARY_FULL);
             return;
         }
-        if (menu.isBusy() || !menu.tryStartBusy()) {
-            sendMessage(player, Lang.MUSIC_CENTER_BUSY);
+        UUID playerId = player.getUniqueId();
+        if (!claimOperation(menu.centerId(), playerId, "shift deposit", freeSlot)
+                || !menu.tryStartBusy()) {
+            releaseOperationClaims(menu.centerId(), playerId, freeSlot);
+            sendMessage(player, menu.isBusy() ? Lang.MUSIC_CENTER_BUSY : Lang.MUSIC_CENTER_SLOT_OCCUPIED);
             return;
         }
         CompletableFuture<ExchangeResult> future = manager.playerExchange()
-                .deposit(player, menu.centerId(), slot, freeCenterSlot);
-        completeAsync(menu, player, "deposit", future);
+                .deposit(player, menu.centerId(), playerSlot, freeSlot, menu);
+        runOperation(player, menu, "shift deposit", future, new int[]{freeSlot}, result -> {
+        });
     }
 
-    private void handlePlayerLeft(Player player, MusicCenterMenu menu, int slot) {
-        CenterSession session = requireFreshSession(player, menu);
-        if (session == null) {
+    private void startNumberKeyExchange(Player player, MusicCenterMenu menu, CenterSession session,
+                                        int centerSlot, DiscRecord disc, int hotbarButton) {
+        if (hotbarButton < 0 || hotbarButton >= HOTBAR_SLOTS) {
             return;
         }
-        ItemStack clickedItem = player.getInventory().getItem(slot);
-        MusicCenterMenu.Selection selection = menu.selection();
-        if (selection == null) {
-            if (!MusicCenterDiscEligibility.isSupportedDisc(clickedItem)) {
+        ItemStack hotbar = player.getInventory().getItem(hotbarButton);
+        UUID playerId = player.getUniqueId();
+        if (isEmpty(hotbar)) {
+            if (!claimOperation(menu.centerId(), playerId, "hotbar withdraw", centerSlot)
+                    || !menu.tryStartBusy()) {
+                releaseOperationClaims(menu.centerId(), playerId, centerSlot);
+                sendMessage(player, menu.isBusy() ? Lang.MUSIC_CENTER_BUSY : Lang.MUSIC_CENTER_SLOT_OCCUPIED);
                 return;
             }
-            if (clickedItem.getAmount() != 1) {
-                sendMessage(player, Lang.MUSIC_CENTER_NOT_A_DISC);
-                return;
-            }
-            byte[] data = snapshotItem(clickedItem);
-            if (data == null) {
-                sendMessage(player, Lang.MUSIC_CENTER_ACTION_FAILED);
-                return;
-            }
-            menu.setSelection(new MusicCenterMenu.PlayerSelection(slot, data));
-            render(menu, player, session);
-            return;
-        }
-        if (selection instanceof MusicCenterMenu.PlayerSelection playerSelection) {
-            if (playerSelection.slot() == slot) {
-                menu.clearSelection();
-                render(menu, player, session);
-                return;
-            }
-            if (!MusicCenterDiscEligibility.isSupportedDisc(clickedItem)) {
-                return;
-            }
-            if (clickedItem.getAmount() != 1) {
-                sendMessage(player, Lang.MUSIC_CENTER_NOT_A_DISC);
-                return;
-            }
-            byte[] data = snapshotItem(clickedItem);
-            if (data == null) {
-                sendMessage(player, Lang.MUSIC_CENTER_ACTION_FAILED);
-                return;
-            }
-            menu.setSelection(new MusicCenterMenu.PlayerSelection(slot, data));
-            render(menu, player, session);
-            return;
-        }
-        if (selection instanceof MusicCenterMenu.LibrarySelection librarySelection) {
-            if (clickedItem != null && !clickedItem.getType().isAir()) {
-                sendMessage(player, Lang.MUSIC_CENTER_TARGET_OCCUPIED);
-                return;
-            }
-            DiscRecord source = discAt(session, librarySelection.slot());
-            if (source == null || !source.id().equals(librarySelection.discId())) {
-                menu.clearSelection();
-                render(menu, player, session);
-                sendMessage(player, Lang.MUSIC_CENTER_DISC_NOT_FOUND);
-                return;
-            }
-            if (!matchesRendered(menu, librarySelection.slot(), source.id())) {
-                menu.clearSelection();
-                render(menu, player, session);
-                sendMessage(player, Lang.MUSIC_CENTER_STALE);
-                return;
-            }
-            if (menu.isBusy() || !menu.tryStartBusy()) {
-                sendMessage(player, Lang.MUSIC_CENTER_BUSY);
-                return;
-            }
-            menu.clearSelection();
+            boolean wasPlayingCurrent = stopIfCurrentPlaying(menu.centerId(), disc.id());
             CompletableFuture<ExchangeResult> future = manager.playerExchange()
-                    .withdrawToSlot(player, menu.centerId(), librarySelection.slot(), slot);
-            completeAsync(menu, player, "withdraw", future);
-        }
-    }
-
-    private void handleControlClick(Player player, MusicCenterMenu menu, int slot) {
-        CenterSession session = requireFreshSession(player, menu);
-        if (session == null) {
+                    .withdrawToSlot(player, menu.centerId(), centerSlot, hotbarButton, menu);
+            future.whenComplete((result, error) -> scheduleCompletion(player, menu, "hotbar withdraw", () -> {
+                menu.finishBusy();
+                releaseOperationClaims(menu.centerId(), playerId, centerSlot);
+                boolean success = error == null && result != null && result.isSuccess();
+                reportExchangeResult(player, menu, "hotbar withdraw", result, error);
+                if (!success && wasPlayingCurrent && result != null
+                        && result.status() != ExchangeStatus.DISPUTED) {
+                    resumeDisc(menu.centerId(), disc.id());
+                }
+                refreshCenter(menu.centerId());
+            }));
             return;
         }
+        if (!isSingleSupportedDisc(hotbar)) {
+            sendMessage(player, Lang.MUSIC_CENTER_NOT_A_DISC);
+            return;
+        }
+        if (!claimOperation(menu.centerId(), playerId, "hotbar exchange", centerSlot)
+                || !menu.tryStartBusy()) {
+            releaseOperationClaims(menu.centerId(), playerId, centerSlot);
+            sendMessage(player, menu.isBusy() ? Lang.MUSIC_CENTER_BUSY : Lang.MUSIC_CENTER_SLOT_OCCUPIED);
+            return;
+        }
+        boolean wasPlayingCurrent = stopIfCurrentPlaying(menu.centerId(), disc.id());
+        CompletableFuture<ExchangeResult> future = manager.playerExchange()
+                .exchangeHotbarWithCenter(player, menu.centerId(), centerSlot, hotbarButton, disc.id(), menu);
+        future.whenComplete((result, error) -> scheduleCompletion(player, menu, "hotbar exchange", () -> {
+            menu.finishBusy();
+            releaseOperationClaims(menu.centerId(), playerId, centerSlot);
+            boolean success = error == null && result != null && result.isSuccess();
+            reportExchangeResult(player, menu, "hotbar exchange", result, error);
+            if (!success && wasPlayingCurrent && result != null
+                    && result.status() != ExchangeStatus.DISPUTED) {
+                resumeDisc(menu.centerId(), disc.id());
+            }
+            refreshCenter(menu.centerId());
+        }));
+    }
+
+    private void startWithdrawReservedToSlot(Player player, MusicCenterMenu menu,
+                                             MusicCenterMenu.HeldDisc held, int playerSlot,
+                                             ItemStack target) {
+        UUID playerId = player.getUniqueId();
+        int sourceSlot = held.slot();
+        boolean emptyTarget = isEmpty(target);
+        if (!claimOperation(menu.centerId(), playerId, "withdraw reserved", sourceSlot)
+                || !menu.tryStartBusy()) {
+            releaseOperationClaims(menu.centerId(), playerId, sourceSlot);
+            sendMessage(player, menu.isBusy() ? Lang.MUSIC_CENTER_BUSY : Lang.MUSIC_CENTER_SLOT_OCCUPIED);
+            return;
+        }
+        boolean wasPlayingCurrent = stopIfCurrentPlaying(menu.centerId(), held.discId());
+        clearManagedCursor(player, menu);
+        CompletableFuture<ExchangeResult> future = emptyTarget
+                ? manager.playerExchange().withdrawToSlot(player, menu.centerId(), sourceSlot, playerSlot, menu)
+                : manager.playerExchange().withdrawToSlotReplacing(player, menu.centerId(), sourceSlot,
+                playerSlot, menu);
+        future.whenComplete((result, error) -> scheduleCompletion(player, menu, "withdraw reserved", () -> {
+            menu.finishBusy();
+            releaseOperationClaims(menu.centerId(), playerId, sourceSlot);
+            boolean success = isSuccessResult(result, error);
+            boolean rejected = isRejectionResult(result, error);
+            reportExchangeResult(player, menu, "withdraw reserved", result, error);
+            if (menu.isClosed()) {
+                removeReservation(menu.centerId(), sourceSlot, playerId, held.discId());
+                menu.setCursorManaged(false);
+                menu.clearHeldDisc();
+                menu.clearPendingInsert();
+                refreshCenter(menu.centerId());
+                return;
+            }
+            if (success || !rejected) {
+                if (menu.isCursorManaged() && menu.heldDisc() != null
+                        && matchesAny(player.getItemOnCursor(), held.itemData())) {
+                    clearManagedCursor(player, menu);
+                } else {
+                    menu.setCursorManaged(false);
+                }
+                removeReservation(menu.centerId(), sourceSlot, playerId, held.discId());
+                menu.clearHeldDisc();
+                menu.clearPendingInsert();
+            } else if (isActiveSession(player, menu) && menu.heldDisc() != null
+                    && menu.heldDisc().slot() == sourceSlot
+                    && menu.heldDisc().discId().equals(held.discId())
+                    && isEmpty(player.getItemOnCursor())) {
+                try {
+                    player.setItemOnCursor(MusicCenterItemCodec.deserialize(held.itemData()));
+                    menu.setCursorManaged(true);
+                } catch (RuntimeException e) {
+                    logger.log(Level.SEVERE, "Failed to restore held cursor center=" + menu.centerId(), e);
+                    menu.setCursorManaged(false);
+                    removeReservation(menu.centerId(), sourceSlot, playerId, held.discId());
+                    menu.clearHeldDisc();
+                    menu.clearPendingInsert();
+                }
+                if (wasPlayingCurrent) {
+                    resumeDisc(menu.centerId(), held.discId());
+                }
+            } else {
+                if (isActiveSession(player, menu) && menu.isCursorManaged() && menu.heldDisc() != null
+                        && matchesAny(player.getItemOnCursor(), held.itemData())) {
+                    clearManagedCursor(player, menu);
+                } else {
+                    menu.setCursorManaged(false);
+                }
+                removeReservation(menu.centerId(), sourceSlot, playerId, held.discId());
+                menu.clearHeldDisc();
+                menu.clearPendingInsert();
+                if (wasPlayingCurrent) {
+                    resumeDisc(menu.centerId(), held.discId());
+                }
+            }
+            refreshCenter(menu.centerId());
+        }));
+    }
+
+    private void startExtractPendingSwap(Player player, MusicCenterMenu menu,
+                                         MusicCenterMenu.HeldDisc held, MusicCenterMenu.PendingInsert pending,
+                                         int playerSlot, ItemStack target) {
+        UUID playerId = player.getUniqueId();
+        int sourceSlot = held.slot();
+        if (!claimOperation(menu.centerId(), playerId, "pending extract", sourceSlot)
+                || !menu.tryStartBusy()) {
+            releaseOperationClaims(menu.centerId(), playerId, sourceSlot);
+            sendMessage(player, menu.isBusy() ? Lang.MUSIC_CENTER_BUSY : Lang.MUSIC_CENTER_SLOT_OCCUPIED);
+            return;
+        }
+        boolean wasPlayingCurrent = stopIfCurrentPlaying(menu.centerId(), held.discId());
+        CompletableFuture<ExchangeResult> future = manager.playerExchange()
+                .extractPendingSwapToSlot(player, menu.centerId(), sourceSlot, playerSlot,
+                        pending.journalId(), held.discId(), menu);
+        future.whenComplete((result, error) -> scheduleCompletion(player, menu, "pending extract", () -> {
+            menu.finishBusy();
+            releaseOperationClaims(menu.centerId(), playerId, sourceSlot);
+            boolean success = isSuccessResult(result, error);
+            boolean rejected = isRejectionResult(result, error);
+            reportExchangeResult(player, menu, "pending extract", result, error);
+            boolean consumed = menu.pendingInsert() == null;
+            if (menu.isClosed()) {
+                if (!consumed) {
+                    finishClosedPendingOutcome(player, menu, result, error);
+                }
+                refreshCenter(menu.centerId());
+                return;
+            }
+            if (consumed || success) {
+                if (menu.isCursorManaged() && menu.heldDisc() != null
+                        && matchesAny(player.getItemOnCursor(), held.itemData())) {
+                    clearManagedCursor(player, menu);
+                } else {
+                    menu.setCursorManaged(false);
+                }
+                removeReservation(menu.centerId(), sourceSlot, playerId, held.discId());
+                menu.clearHeldDisc();
+                menu.clearPendingInsert();
+            } else if (rejected) {
+                MusicCenterMenu.PendingInsert currentPending = menu.pendingInsert();
+                boolean sameState = isActiveSession(player, menu)
+                        && menu.heldDisc() != null
+                        && menu.heldDisc().slot() == sourceSlot
+                        && menu.heldDisc().discId().equals(held.discId())
+                        && currentPending != null
+                        && currentPending.journalId().equals(pending.journalId());
+                if (sameState) {
+                    ItemStack cursor = safeCursor(player);
+                    if (isEmpty(cursor)) {
+                        try {
+                            player.setItemOnCursor(MusicCenterItemCodec.deserialize(held.itemData()));
+                            menu.setCursorManaged(true);
+                        } catch (RuntimeException e) {
+                            logger.log(Level.SEVERE, "Failed to restore pending cursor center="
+                                    + menu.centerId(), e);
+                            menu.setCursorManaged(false);
+                            removeReservation(menu.centerId(), sourceSlot, playerId, held.discId());
+                            menu.clearHeldDisc();
+                            menu.clearPendingInsert();
+                        }
+                    } else if (!(menu.isCursorManaged()
+                            && matchesAny(cursor, held.itemData()))) {
+                        menu.setCursorManaged(false);
+                        removeReservation(menu.centerId(), sourceSlot, playerId, held.discId());
+                        menu.clearHeldDisc();
+                        menu.clearPendingInsert();
+                    }
+                } else {
+                    if (menu.isCursorManaged() && menu.heldDisc() != null
+                            && matchesAny(player.getItemOnCursor(), held.itemData())) {
+                        clearManagedCursor(player, menu);
+                    } else {
+                        menu.setCursorManaged(false);
+                    }
+                    removeReservation(menu.centerId(), sourceSlot, playerId, held.discId());
+                    menu.clearHeldDisc();
+                    menu.clearPendingInsert();
+                }
+                if (wasPlayingCurrent) {
+                    resumeDisc(menu.centerId(), held.discId());
+                }
+            } else {
+                if (menu.isCursorManaged() && menu.heldDisc() != null
+                        && matchesAny(player.getItemOnCursor(), held.itemData())) {
+                    clearManagedCursor(player, menu);
+                } else {
+                    menu.setCursorManaged(false);
+                }
+                removeReservation(menu.centerId(), sourceSlot, playerId, held.discId());
+                menu.clearHeldDisc();
+                menu.clearPendingInsert();
+                submitDisputePendingJournal(pending.journalId(),
+                        "Pending extraction outcome is uncertain");
+            }
+            refreshCenter(menu.centerId());
+        }));
+    }
+
+    private void startDropPendingSwap(Player player, MusicCenterMenu menu, MusicCenterMenu.HeldDisc held,
+                                      MusicCenterMenu.PendingInsert pending) {
+        UUID playerId = player.getUniqueId();
+        int sourceSlot = held.slot();
+        if (!claimOperation(menu.centerId(), playerId, "pending drop", sourceSlot)
+                || !menu.tryStartBusy()) {
+            releaseOperationClaims(menu.centerId(), playerId, sourceSlot);
+            sendMessage(player, menu.isBusy() ? Lang.MUSIC_CENTER_BUSY : Lang.MUSIC_CENTER_SLOT_OCCUPIED);
+            return;
+        }
+        boolean wasPlayingCurrent = stopIfCurrentPlaying(menu.centerId(), held.discId());
+        CompletableFuture<ExchangeResult> future = manager.playerExchange()
+                .dropPendingSwap(player, menu.centerId(), sourceSlot, pending.journalId(), held.discId(), menu);
+        future.whenComplete((result, error) -> scheduleCompletion(player, menu, "pending drop", () -> {
+            menu.finishBusy();
+            releaseOperationClaims(menu.centerId(), playerId, sourceSlot);
+            boolean success = isSuccessResult(result, error);
+            boolean rejected = isRejectionResult(result, error);
+            reportExchangeResult(player, menu, "pending drop", result, error);
+            boolean consumed = menu.pendingInsert() == null;
+            if (menu.isClosed()) {
+                if (!consumed) {
+                    finishClosedPendingOutcome(player, menu, result, error);
+                }
+                refreshCenter(menu.centerId());
+                return;
+            }
+            if (consumed || success) {
+                if (menu.isCursorManaged() && menu.heldDisc() != null
+                        && matchesAny(player.getItemOnCursor(), held.itemData())) {
+                    clearManagedCursor(player, menu);
+                } else {
+                    menu.setCursorManaged(false);
+                }
+                removeReservation(menu.centerId(), sourceSlot, playerId, held.discId());
+                menu.clearHeldDisc();
+                menu.clearPendingInsert();
+            } else if (rejected) {
+                if (wasPlayingCurrent) {
+                    resumeDisc(menu.centerId(), held.discId());
+                }
+            } else {
+                if (menu.isCursorManaged() && menu.heldDisc() != null
+                        && matchesAny(player.getItemOnCursor(), held.itemData())) {
+                    clearManagedCursor(player, menu);
+                } else {
+                    menu.setCursorManaged(false);
+                }
+                removeReservation(menu.centerId(), sourceSlot, playerId, held.discId());
+                menu.clearHeldDisc();
+                menu.clearPendingInsert();
+                submitDisputePendingJournal(pending.journalId(),
+                        "Pending drop outcome is uncertain");
+            }
+            refreshCenter(menu.centerId());
+        }));
+    }
+
+    private void startDropReservedDisc(Player player, MusicCenterMenu menu, MusicCenterMenu.HeldDisc held) {
+        UUID playerId = player.getUniqueId();
+        int sourceSlot = held.slot();
+        if (!claimOperation(menu.centerId(), playerId, "reserved drop", sourceSlot)
+                || !menu.tryStartBusy()) {
+            releaseOperationClaims(menu.centerId(), playerId, sourceSlot);
+            sendMessage(player, menu.isBusy() ? Lang.MUSIC_CENTER_BUSY : Lang.MUSIC_CENTER_SLOT_OCCUPIED);
+            return;
+        }
+        boolean wasPlayingCurrent = stopIfCurrentPlaying(menu.centerId(), held.discId());
+        CompletableFuture<ExchangeResult> future = manager.playerExchange()
+                .dropCenterDisc(player, menu.centerId(), sourceSlot, menu);
+        future.whenComplete((result, error) -> scheduleCompletion(player, menu, "reserved drop", () -> {
+            menu.finishBusy();
+            releaseOperationClaims(menu.centerId(), playerId, sourceSlot);
+            boolean success = isSuccessResult(result, error);
+            boolean rejected = isRejectionResult(result, error);
+            reportExchangeResult(player, menu, "reserved drop", result, error);
+            if (menu.isClosed()) {
+                removeReservation(menu.centerId(), sourceSlot, playerId, held.discId());
+                menu.setCursorManaged(false);
+                menu.clearHeldDisc();
+                menu.clearPendingInsert();
+                refreshCenter(menu.centerId());
+                return;
+            }
+            if (success || !rejected) {
+                if (menu.isCursorManaged() && menu.heldDisc() != null
+                        && matchesAny(player.getItemOnCursor(), held.itemData())) {
+                    clearManagedCursor(player, menu);
+                } else {
+                    menu.setCursorManaged(false);
+                }
+                removeReservation(menu.centerId(), sourceSlot, playerId, held.discId());
+                menu.clearHeldDisc();
+                menu.clearPendingInsert();
+            } else if (isActiveSession(player, menu) && menu.heldDisc() != null
+                    && menu.heldDisc().slot() == sourceSlot
+                    && menu.heldDisc().discId().equals(held.discId())
+                    && menu.isCursorManaged()
+                    && matchesAny(player.getItemOnCursor(), held.itemData())) {
+                if (wasPlayingCurrent) {
+                    resumeDisc(menu.centerId(), held.discId());
+                }
+            } else {
+                if (menu.isCursorManaged() && menu.heldDisc() != null
+                        && matchesAny(player.getItemOnCursor(), held.itemData())) {
+                    clearManagedCursor(player, menu);
+                } else {
+                    menu.setCursorManaged(false);
+                }
+                removeReservation(menu.centerId(), sourceSlot, playerId, held.discId());
+                menu.clearHeldDisc();
+                menu.clearPendingInsert();
+            }
+            refreshCenter(menu.centerId());
+        }));
+    }
+
+    private void startDropCenterDisc(Player player, MusicCenterMenu menu, CenterSession session, int slot,
+                                     DiscRecord disc) {
+        UUID playerId = player.getUniqueId();
+        if (!claimOperation(menu.centerId(), playerId, "drop disc", slot)
+                || !menu.tryStartBusy()) {
+            releaseOperationClaims(menu.centerId(), playerId, slot);
+            sendMessage(player, menu.isBusy() ? Lang.MUSIC_CENTER_BUSY : Lang.MUSIC_CENTER_SLOT_OCCUPIED);
+            return;
+        }
+        boolean wasPlayingCurrent = stopIfCurrentPlaying(menu.centerId(), disc.id());
+        CompletableFuture<ExchangeResult> future = manager.playerExchange()
+                .dropCenterDisc(player, menu.centerId(), slot, menu);
+        future.whenComplete((result, error) -> scheduleCompletion(player, menu, "drop disc", () -> {
+            menu.finishBusy();
+            releaseOperationClaims(menu.centerId(), playerId, slot);
+            boolean success = isSuccessResult(result, error);
+            boolean rejected = isRejectionResult(result, error);
+            reportExchangeResult(player, menu, "drop disc", result, error);
+            if (!success && rejected && wasPlayingCurrent) {
+                resumeDisc(menu.centerId(), disc.id());
+            }
+            refreshCenter(menu.centerId());
+        }));
+    }
+
+    private void handleControlClick(Player player, MusicCenterMenu menu, CenterSession session, int slot) {
         CenterPlaybackStatus status = playback.status(menu.centerId()).orElse(null);
         if (status == null) {
             sendMessage(player, Lang.MUSIC_CENTER_NOT_READY);
@@ -512,7 +1480,8 @@ public final class MusicCenterMenuManager {
                 }
             }
             case MusicCenterMenu.CONTROL_SHUFFLE -> playback.setShuffle(menu.centerId(), !status.shuffle());
-            case MusicCenterMenu.CONTROL_REPEAT -> playback.setRepeatMode(menu.centerId(), nextRepeat(status.repeatMode()));
+            case MusicCenterMenu.CONTROL_REPEAT -> playback.setRepeatMode(menu.centerId(),
+                    nextRepeat(status.repeatMode()));
             default -> {
                 return;
             }
@@ -520,69 +1489,371 @@ public final class MusicCenterMenuManager {
         refreshCenter(menu.centerId());
     }
 
-    private void completeAsync(MusicCenterMenu menu, Player player, String action,
-                               CompletableFuture<ExchangeResult> future) {
+    private void runOperation(Player player, MusicCenterMenu menu, String action,
+                              CompletableFuture<ExchangeResult> future, int[] claimedSlots,
+                              Consumer<ExchangeResult> after) {
         if (future == null) {
             menu.finishBusy();
+            releaseOperationClaims(menu.centerId(), player.getUniqueId(), claimedSlots);
             sendMessage(player, Lang.MUSIC_CENTER_ACTION_FAILED);
+            after.accept(new ExchangeResult(ExchangeStatus.FAILED, null, "No result"));
             return;
         }
-        future.whenComplete((result, error) -> {
-            Runnable task = () -> {
-                menu.finishBusy();
-                if (!player.isOnline() || menu.isClosed()) {
-                    return;
-                }
-                if (error != null || result == null) {
-                    logger.log(Level.WARNING, "Music center menu " + action + " failed center="
-                            + menu.centerId() + " player=" + player.getUniqueId(), error);
-                    sendMessage(player, Lang.MUSIC_CENTER_ACTION_FAILED);
-                } else if (!result.isSuccess()) {
-                    if (CustomDiscs.isDebugMode()) {
-                        logger.info("Music center menu " + action + " rejected center=" + menu.centerId()
-                                + " player=" + player.getUniqueId() + " status=" + result.status()
-                                + " message=" + result.message());
-                    }
-                    sendExchangeError(player, result.status());
-                }
-                refreshCenter(menu.centerId());
-            };
-            Location location = menu.centerLocation();
-            boolean scheduled = location != null && manager.scheduleOnGameThread(location,
-                    "finish music center menu " + action, task);
-            if (!scheduled) {
+        UUID playerId = player.getUniqueId();
+        future.whenComplete((result, error) -> scheduleCompletion(player, menu, action, () -> {
+            menu.finishBusy();
+            releaseOperationClaims(menu.centerId(), playerId, claimedSlots);
+            reportExchangeResult(player, menu, action, result, error);
+            ExchangeResult effective = error == null && result != null ? result
+                    : new ExchangeResult(ExchangeStatus.FAILED, null,
+                    error == null ? "No result" : error.getMessage());
+            after.accept(effective);
+            refreshCenter(menu.centerId());
+        }));
+    }
+
+    private void reportExchangeResult(Player player, MusicCenterMenu menu, String action,
+                                      ExchangeResult result, Throwable error) {
+        if (error != null || result == null) {
+            logger.log(Level.WARNING, "Music center menu " + action + " failed center=" + menu.centerId()
+                    + " player=" + player.getUniqueId(), error);
+            if (!menu.isClosed() && player.isOnline()) {
+                sendMessage(player, Lang.MUSIC_CENTER_ACTION_FAILED);
+            }
+            return;
+        }
+        if (result.isSuccess()) {
+            return;
+        }
+        if (CustomDiscs.isDebugMode()) {
+            logger.info("Music center menu " + action + " rejected center=" + menu.centerId()
+                    + " player=" + player.getUniqueId() + " status=" + result.status()
+                    + " message=" + result.message());
+        }
+        if (!menu.isClosed() && player.isOnline()) {
+            sendExchangeError(player, result.status());
+        }
+    }
+
+    private void scheduleCompletion(Player player, MusicCenterMenu menu, String action, Runnable task) {
+        Location location = menu.centerLocation();
+        Runnable wrapped = () -> {
+            try {
+                task.run();
+            } catch (RuntimeException e) {
+                logger.log(Level.SEVERE, "Music center menu completion failed action=" + action
+                        + " center=" + menu.centerId(), e);
                 menu.finishBusy();
             }
-        });
-    }
-
-    private void sendExchangeError(Player player, ExchangeStatus status) {
-        Lang message = switch (status) {
-            case REJECTED_STALE -> Lang.MUSIC_CENTER_STALE;
-            case REJECTED_SLOT_OCCUPIED -> Lang.MUSIC_CENTER_SLOT_OCCUPIED;
-            case REJECTED_NOT_FOUND -> Lang.MUSIC_CENTER_DISC_NOT_FOUND;
-            case REJECTED_CENTER_NOT_READY -> Lang.MUSIC_CENTER_NOT_READY;
-            case REJECTED_BLOCKED, REJECTED_RETIRED -> Lang.MUSIC_CENTER_ITEM_BLOCKED;
-            case REJECTED_INVALID -> Lang.MUSIC_CENTER_INVALID_ACTION;
-            case OK, FAILED, DISPUTED -> Lang.MUSIC_CENTER_ACTION_FAILED;
         };
-        sendMessage(player, message);
+        if (!manager.scheduleOnGameThread(location, "finish music center menu " + action, wrapped)) {
+            menu.finishBusy();
+            logger.warning("Failed to schedule music center menu completion action=" + action
+                    + " center=" + menu.centerId() + " player=" + player.getUniqueId());
+        }
     }
 
-    private CenterSession requireFreshSession(Player player, MusicCenterMenu menu) {
-        CenterSession session = library.findById(menu.centerId()).orElse(null);
-        if (session == null || !session.isReady() || session.center() == null
-                || session.center().status() != CenterStatus.ACTIVE) {
-            sendMessage(player, Lang.MUSIC_CENTER_NOT_READY);
-            closeMenu(menu);
-            return null;
+    private void finishClosedPendingOutcome(Player player, MusicCenterMenu menu, ExchangeResult result,
+                                            Throwable error) {
+        MusicCenterMenu.HeldDisc held = menu.heldDisc();
+        MusicCenterMenu.PendingInsert pending = menu.pendingInsert();
+        menu.setCursorManaged(false);
+        if (held != null) {
+            removeReservation(menu.centerId(), held.slot(), menu.viewerId(), held.discId());
         }
-        if (menu.renderedVersion() != session.center().stateVersion()) {
-            render(menu, player, session);
-            sendMessage(player, Lang.MUSIC_CENTER_STALE);
-            return null;
+        menu.clearHeldDisc();
+        menu.clearPendingInsert();
+        if (pending == null || isSuccessResult(result, error)) {
+            return;
         }
-        return session;
+        if (isRejectionResult(result, error)) {
+            if (menu.isDeathDeferred()) {
+                deferPendingForRespawn(menu.viewerId(), pending,
+                        "Pending operation rejected after death");
+            } else {
+                returnPendingItemAndResolve(player, pending, "Pending operation rejected after menu closed",
+                        false, null, null);
+            }
+        } else {
+            submitDisputePendingJournal(pending.journalId(),
+                    "Pending operation outcome is uncertain after menu closed", null, null);
+        }
+    }
+
+    private void detachSession(Player player, MusicCenterMenu menu, boolean closeInventory) {
+        if (menu == null) {
+            return;
+        }
+        menu.markClosed();
+        if (menu.isBusy() && menu.pendingInsert() != null) {
+            clearManagedCursor(player, menu);
+        } else {
+            finishDetachedSession(player, menu);
+        }
+        if (closeInventory && player != null && player.isOnline()
+                && player.getOpenInventory().getTopInventory().getHolder() == menu) {
+            player.closeInventory();
+        }
+    }
+
+    private void finishDetachedSession(Player player, MusicCenterMenu menu) {
+        MusicCenterMenu.HeldDisc held = menu.heldDisc();
+        MusicCenterMenu.PendingInsert pending = menu.pendingInsert();
+        clearManagedCursor(player, menu);
+        if (held != null) {
+            removeReservation(menu.centerId(), held.slot(), menu.viewerId(), held.discId());
+        }
+        menu.setCursorManaged(false);
+        menu.clearHeldDisc();
+        menu.clearPendingInsert();
+        if (pending != null) {
+            boolean confirmed = deliverPendingItemConfirmed(player, pending.itemData());
+            if (confirmed) {
+                submitAbortPendingJournal(pending.journalId(), "Music center menu closed", null, null);
+            } else {
+                submitDisputePendingJournal(pending.journalId(),
+                        "Music center menu closed and pending item return was not confirmed", null, null);
+            }
+        }
+        refreshCenter(menu.centerId());
+    }
+
+    private void returnPendingItemAndResolve(Player player, MusicCenterMenu.PendingInsert pending, String reason,
+                                             boolean notifyBlocked, Location location, Runnable after) {
+        boolean confirmed = deliverPendingItemConfirmed(player, pending.itemData());
+        if (confirmed) {
+            submitAbortPendingJournal(pending.journalId(), reason, location, after);
+        } else {
+            if (notifyBlocked && player != null && player.isOnline()) {
+                sendMessage(player, Lang.MUSIC_CENTER_ITEM_BLOCKED);
+            }
+            submitDisputePendingJournal(pending.journalId(), reason + ": pending item return failed",
+                    location, after);
+        }
+    }
+
+    private void submitAbortPendingJournal(UUID journalId, String reason) {
+        submitAbortPendingJournal(journalId, reason, null, null);
+    }
+
+    private void submitAbortPendingJournal(UUID journalId, String reason, Location location, Runnable after) {
+        manager.submitDatabaseTask("abort pending replacement journal=" + journalId,
+                        () -> manager.exchangeService().abortPreparedDeposit(journalId, reason))
+                .whenComplete((result, error) -> {
+                    if (error != null || result == null || !result.isSuccess()) {
+                        logger.warning("Failed to abort pending replacement journal=" + journalId
+                                + ": " + (error == null ? (result == null ? "no result" : result.status())
+                                : error.getMessage()));
+                    }
+                    runAfter(location, after);
+                });
+    }
+
+    private void submitDisputePendingJournal(UUID journalId, String reason) {
+        submitDisputePendingJournal(journalId, reason, null, null);
+    }
+
+    private void submitDisputePendingJournal(UUID journalId, String reason, Location location, Runnable after) {
+        manager.submitDatabaseTask("dispute pending replacement journal=" + journalId,
+                        () -> manager.exchangeService().disputeOperation(journalId, reason))
+                .whenComplete((result, error) -> {
+                    if (error != null || result == null) {
+                        logger.warning("Failed to dispute pending replacement journal=" + journalId
+                                + ": " + (error == null ? "no result" : error.getMessage()));
+                    }
+                    runAfter(location, after);
+                });
+    }
+
+    private void runAfter(Location location, Runnable after) {
+        if (after == null) {
+            return;
+        }
+        if (location != null && manager.scheduleOnGameThread(location, "continue menu cleanup", after)) {
+            return;
+        }
+        logger.warning("Failed to schedule menu cleanup continuation");
+    }
+
+    boolean deliverPendingItemConfirmed(Player player, byte[] itemData) {
+        if (!isCurrentPlayer(player)) {
+            return false;
+        }
+        ItemStack stack;
+        try {
+            stack = MusicCenterItemCodec.deserialize(itemData);
+            if (stack == null || stack.getType().isAir() || stack.getAmount() != 1) {
+                return false;
+            }
+        } catch (RuntimeException e) {
+            logger.log(Level.SEVERE, "Failed to restore pending item player=" + player.getUniqueId(), e);
+            return false;
+        }
+        try {
+            Map<Integer, ItemStack> leftover = player.getInventory().addItem(stack);
+            if (!leftover.isEmpty()) {
+                Location location = player.getLocation();
+                for (ItemStack remaining : leftover.values()) {
+                    if (remaining == null || remaining.getType().isAir() || remaining.getAmount() <= 0) {
+                        continue;
+                    }
+                    Item dropped = player.getWorld().dropItemNaturally(location, remaining);
+                    if (dropped == null || !dropped.isValid() || dropped.isDead()) {
+                        return false;
+                    }
+                }
+            }
+            if (!isCurrentPlayer(player)) {
+                return false;
+            }
+            player.saveData();
+            return true;
+        } catch (RuntimeException e) {
+            logger.log(Level.SEVERE, "Failed to deliver pending item player=" + player.getUniqueId(), e);
+            return false;
+        }
+    }
+
+    private void clearManagedCursor(Player player, MusicCenterMenu menu) {
+        MusicCenterMenu.HeldDisc held = menu.heldDisc();
+        boolean managed = menu.isCursorManaged();
+        if (held == null || !isCurrentPlayer(player)) {
+            menu.setCursorManaged(false);
+            return;
+        }
+        try {
+            ItemStack cursor = player.getItemOnCursor();
+            if (managed && matchesAny(cursor, held.itemData())) {
+                player.setItemOnCursor(null);
+            }
+            menu.setCursorManaged(false);
+        } catch (RuntimeException e) {
+            logger.log(Level.WARNING, "Failed to clear managed cursor player=" + player.getUniqueId(), e);
+        }
+    }
+
+    void consumeMaterializedCursor(MusicCenterMenu menu) {
+        if (menu == null) {
+            return;
+        }
+        MusicCenterMenu.HeldDisc held = menu.heldDisc();
+        if (held != null) {
+            removeReservation(menu.centerId(), held.slot(), menu.viewerId(), held.discId());
+        }
+        menu.setCursorManaged(false);
+        menu.clearHeldDisc();
+        menu.clearPendingInsert();
+    }
+
+    private boolean isCurrentPlayer(Player player) {
+        if (player == null || !player.isOnline()) {
+            return false;
+        }
+        return playerLookup.apply(player.getUniqueId()) == player;
+    }
+
+    boolean isActiveSession(Player player, MusicCenterMenu menu) {
+        if (player == null || menu == null || !player.isOnline() || menu.isClosed()) {
+            return false;
+        }
+        return menusByPlayer.get(player.getUniqueId()) == menu
+                && player.getOpenInventory().getTopInventory().getHolder() == menu;
+    }
+
+    boolean isMenuActionAllowed(Player player, MusicCenterMenu menu) {
+        if (player == null || menu == null || !manager.isAvailable()
+                || !manager.isCenterInstanceIntact(menu.centerId())) {
+            return false;
+        }
+        MusicCenterAccessService accessService = manager.accessService();
+        if (accessService == null) {
+            return false;
+        }
+        return accessService.check(player, menu.centerLocation()).allowed();
+    }
+
+    private boolean inventoryContains(Player player, byte[] itemData) {
+        if (player == null) {
+            return false;
+        }
+        for (int slot = 0; slot < PLAYER_STORAGE_SLOTS; slot++) {
+            ItemStack stack = player.getInventory().getItem(slot);
+            if (matchesAny(stack, itemData)) {
+                return true;
+            }
+        }
+        return matchesAny(player.getInventory().getItemInOffHand(), itemData);
+    }
+
+    private void resolveUnappliedPreparedDeposit(Player player, UUID journalId, byte[] itemData, String reason,
+                                                 boolean preserveCursor) {
+        if (!isCurrentPlayer(player)) {
+            submitDisputePendingJournal(journalId, reason + ": player is offline or replaced", null, null);
+            return;
+        }
+        if (matchesAny(player.getItemOnCursor(), itemData)) {
+            if (preserveCursor) {
+                submitAbortPendingJournal(journalId, reason, null, null);
+                return;
+            }
+            submitDisputePendingJournal(journalId, reason
+                    + ": cursor item belongs to an inactive session", null, null);
+            return;
+        }
+        if (inventoryContains(player, itemData)) {
+            try {
+                player.saveData();
+                submitAbortPendingJournal(journalId, reason, null, null);
+            } catch (RuntimeException e) {
+                logger.log(Level.SEVERE, "Failed to save returned pending item player="
+                        + player.getUniqueId(), e);
+                submitDisputePendingJournal(journalId, reason + ": player data save failed", null, null);
+            }
+            return;
+        }
+        submitDisputePendingJournal(journalId, reason + ": pending item location is unknown", null, null);
+    }
+
+    private static boolean isSuccessResult(ExchangeResult result, Throwable error) {
+        return error == null && result != null && result.isSuccess();
+    }
+
+    private static boolean isRejectionResult(ExchangeResult result, Throwable error) {
+        return error == null && result != null && result.status() != ExchangeStatus.OK
+                && result.status() != ExchangeStatus.DISPUTED
+                && result.status() != ExchangeStatus.FAILED;
+    }
+
+    private void resumeDisc(UUID centerId, UUID discId) {
+        if (!manager.isCenterInstanceIntact(centerId)) {
+            return;
+        }
+        playback.selectDisc(centerId, discId);
+    }
+
+    private boolean stopIfCurrentPlaying(UUID centerId, UUID discId) {
+        CenterPlaybackStatus status = playback.status(centerId).orElse(null);
+        if (status == null || !status.playing() || status.currentDiscId() == null
+                || !status.currentDiscId().equals(discId)) {
+            return false;
+        }
+        playback.stopPlayback(centerId);
+        return true;
+    }
+
+    private int findFreeLibrarySlot(UUID centerId, CenterSession session) {
+        boolean[] occupied = new boolean[MusicCenterRepository.SLOT_COUNT];
+        for (DiscRecord disc : session.discs()) {
+            if (disc.slot() >= 0 && disc.slot() < occupied.length) {
+                occupied[disc.slot()] = true;
+            }
+        }
+        for (int slot = 0; slot < occupied.length; slot++) {
+            if (!occupied[slot] && !isSlotReservedOrClaimed(centerId, slot)) {
+                return slot;
+            }
+        }
+        return -1;
     }
 
     private boolean ensureCenterAndAccess(Player player, MusicCenterMenu menu, Location centerLocation) {
@@ -610,12 +1881,33 @@ public final class MusicCenterMenuManager {
         return true;
     }
 
+    private CenterSession requireFreshSession(Player player, MusicCenterMenu menu) {
+        CenterSession session = library.findById(menu.centerId()).orElse(null);
+        if (session == null || !session.isReady() || session.center() == null
+                || session.center().status() != CenterStatus.ACTIVE) {
+            sendMessage(player, Lang.MUSIC_CENTER_NOT_READY);
+            closeMenu(menu);
+            return null;
+        }
+        if (menu.renderedVersion() != session.center().stateVersion()) {
+            render(menu, player, session);
+            sendMessage(player, Lang.MUSIC_CENTER_STALE);
+            return null;
+        }
+        return session;
+    }
+
     void render(MusicCenterMenu menu, Player player, CenterSession session) {
-        render(menu, player, session, playback, logger);
+        render(menu, player, session, playback, logger, reservedSlotsFor(menu));
     }
 
     static void render(MusicCenterMenu menu, Player player, CenterSession session,
                        MusicCenterPlaybackManager playback, Logger logger) {
+        render(menu, player, session, playback, logger, Set.of());
+    }
+
+    static void render(MusicCenterMenu menu, Player player, CenterSession session,
+                       MusicCenterPlaybackManager playback, Logger logger, Set<Integer> reservedSlots) {
         if (menu.isClosed()) {
             return;
         }
@@ -635,17 +1927,30 @@ public final class MusicCenterMenuManager {
         }
         long version = session.center() == null ? -1L : session.center().stateVersion();
         menu.updateRenderedSnapshot(version, discIds);
-        validateSelection(menu, player, discsById);
 
         UUID currentId = status.currentDiscId();
         int currentIndex = currentId == null ? -1 : status.order().indexOf(currentId);
         int position = currentIndex < 0 ? 0 : currentIndex + 1;
         int total = status.order().size();
         for (DiscRecord disc : discs) {
-            ItemStack display = renderDisc(player, disc, status.playing(), currentId, menu.selection(), logger);
-            if (disc.slot() >= MusicCenterMenu.LIBRARY_START && disc.slot() < MusicCenterMenu.LIBRARY_END) {
-                inventory.setItem(disc.slot(), display);
+            if (!MusicCenterMenu.isLibrarySlot(disc.slot())) {
+                continue;
             }
+            MusicCenterMenu.HeldDisc held = menu.heldDisc();
+            if (held != null && held.slot() == disc.slot()) {
+                MusicCenterMenu.PendingInsert pending = menu.pendingInsert();
+                if (pending != null && pending.slot() == disc.slot()) {
+                    ItemStack pendingDisplay = renderPendingItem(pending.itemData(), player, logger);
+                    if (pendingDisplay != null) {
+                        inventory.setItem(disc.slot(), pendingDisplay);
+                    }
+                }
+                continue;
+            }
+            boolean reserved = reservedSlots.contains(disc.slot());
+            ItemStack display = renderDisc(player, disc, status.playing(), currentId,
+                    reserved, logger);
+            inventory.setItem(disc.slot(), display);
         }
         inventory.setItem(MusicCenterMenu.CONTROL_SHUFFLE, shuffleItem(player, status));
         inventory.setItem(MusicCenterMenu.CONTROL_PREVIOUS,
@@ -659,47 +1964,23 @@ public final class MusicCenterMenuManager {
         inventory.setItem(MusicCenterMenu.CONTROL_REPEAT, repeatItem(player, status));
     }
 
-    private static void validateSelection(MusicCenterMenu menu, Player player, Map<UUID, DiscRecord> discsById) {
-        MusicCenterMenu.Selection selection = menu.selection();
-        if (selection == null) {
-            return;
-        }
-        if (selection instanceof MusicCenterMenu.LibrarySelection librarySelection) {
-            DiscRecord disc = discsById.get(librarySelection.discId());
-            if (disc == null || disc.slot() != librarySelection.slot()) {
-                menu.clearSelection();
-            }
-            return;
-        }
-        if (selection instanceof MusicCenterMenu.PlayerSelection playerSelection) {
-            if (!matchesPlayerSelection(player, playerSelection)) {
-                menu.clearSelection();
-            }
-        }
-    }
-
-    private static boolean matchesPlayerSelection(Player player, MusicCenterMenu.PlayerSelection selection) {
-        if (selection.slot() < 0 || selection.slot() >= PLAYER_STORAGE_SLOTS) {
-            return false;
-        }
-        ItemStack stack = player.getInventory().getItem(selection.slot());
-        if (stack == null || stack.getType().isAir()) {
-            return false;
-        }
+    private static ItemStack renderPendingItem(byte[] itemData, Player player, Logger logger) {
         try {
-            return Arrays.equals(selection.itemData(), MusicCenterItemCodec.serialize(stack));
+            ItemStack stored = MusicCenterItemCodec.deserialize(itemData);
+            if (stored == null || stored.getType().isAir()) {
+                throw new IllegalArgumentException("Empty pending item");
+            }
+            ItemStack copy = stored.clone();
+            applyDiscHints(copy, player, false);
+            return copy;
         } catch (RuntimeException e) {
-            return false;
+            logger.log(Level.WARNING, "Failed to render pending music center item", e);
+            return null;
         }
-    }
-
-    private boolean matchesRendered(MusicCenterMenu menu, int slot, UUID expectedDiscId) {
-        UUID rendered = menu.renderedDiscIds().get(slot);
-        return Objects.equals(rendered, expectedDiscId);
     }
 
     private static ItemStack renderDisc(Player player, DiscRecord disc, boolean playing, UUID currentDiscId,
-                                         MusicCenterMenu.Selection selection, Logger logger) {
+                                        boolean reserved, Logger logger) {
         ItemStack copy;
         try {
             ItemStack stored = MusicCenterItemCodec.deserialize(disc.itemData());
@@ -716,32 +1997,40 @@ public final class MusicCenterMenuManager {
             }
             return copy;
         }
+        boolean currentPlaying = playing && disc.id().equals(currentDiscId);
+        applyDiscHints(copy, player, currentPlaying, reserved);
+        return copy;
+    }
+
+    private static void applyDiscHints(ItemStack copy, Player player, boolean currentPlaying) {
+        applyDiscHints(copy, player, currentPlaying, false);
+    }
+
+    private static void applyDiscHints(ItemStack copy, Player player, boolean currentPlaying,
+                                       boolean reserved) {
         ItemMeta meta = copy.getItemMeta();
         if (meta == null) {
-            return copy;
+            return;
         }
         List<Component> lore = new ArrayList<>();
         if (meta.lore() != null) {
             lore.addAll(meta.lore());
         }
-        boolean currentPlaying = playing && disc.id().equals(currentDiscId);
         if (currentPlaying) {
             lore.add(text(player, Lang.MUSIC_CENTER_ITEM_CURRENT_MARK));
         }
-        if (selection instanceof MusicCenterMenu.LibrarySelection librarySelection
-                && librarySelection.slot() == disc.slot()
-                && librarySelection.discId().equals(disc.id())) {
-            lore.add(text(player, Lang.MUSIC_CENTER_ITEM_SOURCE_MARK));
+        if (reserved) {
+            lore.add(text(player, Lang.MUSIC_CENTER_RESERVED));
         }
         lore.add(text(player, Lang.MUSIC_CENTER_HINT_LEFT_CLICK));
         lore.add(text(player, Lang.MUSIC_CENTER_HINT_RIGHT_CLICK));
         lore.add(text(player, Lang.MUSIC_CENTER_HINT_SHIFT_CLICK));
+        lore.add(text(player, Lang.MUSIC_CENTER_HINT_DROP));
         meta.lore(lore);
         if (currentPlaying) {
             meta.setEnchantmentGlintOverride(true);
         }
         copy.setItemMeta(meta);
-        return copy;
     }
 
     private static ItemStack shuffleItem(Player player, CenterPlaybackStatus status) {
@@ -858,38 +2147,22 @@ public final class MusicCenterMenuManager {
         return item;
     }
 
-    private int findFreePlayerSlot(Player player) {
-        for (int slot = 0; slot < PLAYER_STORAGE_SLOTS; slot++) {
-            ItemStack item = player.getInventory().getItem(slot);
-            if (item == null || item.getType().isAir()) {
-                return slot;
-            }
-        }
-        return -1;
+    private void sendExchangeError(Player player, ExchangeStatus status) {
+        Lang message = switch (status) {
+            case REJECTED_STALE -> Lang.MUSIC_CENTER_STALE;
+            case REJECTED_SLOT_OCCUPIED -> Lang.MUSIC_CENTER_SLOT_OCCUPIED;
+            case REJECTED_NOT_FOUND -> Lang.MUSIC_CENTER_DISC_NOT_FOUND;
+            case REJECTED_CENTER_NOT_READY -> Lang.MUSIC_CENTER_NOT_READY;
+            case REJECTED_BLOCKED, REJECTED_RETIRED -> Lang.MUSIC_CENTER_ITEM_BLOCKED;
+            case REJECTED_INVALID -> Lang.MUSIC_CENTER_INVALID_ACTION;
+            case OK, FAILED, DISPUTED -> Lang.MUSIC_CENTER_ACTION_FAILED;
+        };
+        sendMessage(player, message);
     }
 
-    private int findFreeLibrarySlot(CenterSession session) {
-        boolean[] occupied = new boolean[MusicCenterRepository.SLOT_COUNT];
-        for (DiscRecord disc : session.discs()) {
-            if (disc.slot() >= 0 && disc.slot() < occupied.length) {
-                occupied[disc.slot()] = true;
-            }
-        }
-        for (int slot = 0; slot < occupied.length; slot++) {
-            if (!occupied[slot]) {
-                return slot;
-            }
-        }
-        return -1;
-    }
-
-    private byte[] snapshotItem(ItemStack item) {
-        try {
-            return MusicCenterItemCodec.serialize(item);
-        } catch (RuntimeException e) {
-            logger.log(Level.WARNING, "Failed to snapshot music center menu item", e);
-            return null;
-        }
+    private boolean matchesRendered(MusicCenterMenu menu, int slot, UUID expectedDiscId) {
+        UUID rendered = menu.renderedDiscIds().get(slot);
+        return Objects.equals(rendered, expectedDiscId);
     }
 
     private DiscRecord discAt(CenterSession session, int slot) {
@@ -907,6 +2180,104 @@ public final class MusicCenterMenuManager {
             case QUEUE -> RepeatMode.ONE;
             case ONE -> RepeatMode.OFF;
         };
+    }
+
+    private void putReservation(UUID centerId, int slot, HeldSlot reservation) {
+        reservations.computeIfAbsent(centerId, key -> new HashMap<>()).put(slot, reservation);
+    }
+
+    private void removeReservation(UUID centerId, int slot, UUID ownerId, UUID discId) {
+        Map<Integer, HeldSlot> bySlot = reservations.get(centerId);
+        if (bySlot == null) {
+            return;
+        }
+        HeldSlot current = bySlot.get(slot);
+        if (current != null && current.ownerId().equals(ownerId) && current.discId().equals(discId)) {
+            bySlot.remove(slot);
+        }
+        if (bySlot.isEmpty()) {
+            reservations.remove(centerId);
+        }
+    }
+
+    private boolean claimOperation(UUID centerId, UUID ownerId, String action, int... slots) {
+        Map<Integer, OperationClaim> bySlot = operations.computeIfAbsent(centerId, key -> new HashMap<>());
+        for (int slot : slots) {
+            if (bySlot.containsKey(slot) || isReservedByOther(centerId, slot, ownerId)) {
+                return false;
+            }
+        }
+        for (int slot : slots) {
+            bySlot.put(slot, new OperationClaim(ownerId, action));
+        }
+        return true;
+    }
+
+    private void releaseOperationClaims(UUID centerId, UUID ownerId, int... slots) {
+        Map<Integer, OperationClaim> bySlot = operations.get(centerId);
+        if (bySlot == null) {
+            return;
+        }
+        for (int slot : slots) {
+            OperationClaim claim = bySlot.get(slot);
+            if (claim != null && claim.ownerId().equals(ownerId)) {
+                bySlot.remove(slot);
+            }
+        }
+        if (bySlot.isEmpty()) {
+            operations.remove(centerId);
+        }
+    }
+
+    private boolean isReservedByOther(UUID centerId, int slot, UUID viewerId) {
+        Map<Integer, HeldSlot> bySlot = reservations.get(centerId);
+        if (bySlot == null) {
+            return false;
+        }
+        HeldSlot reservation = bySlot.get(slot);
+        return reservation != null && !reservation.ownerId().equals(viewerId);
+    }
+
+    private boolean isSlotLockedByOther(UUID centerId, int slot, UUID viewerId) {
+        if (isReservedByOther(centerId, slot, viewerId)) {
+            return true;
+        }
+        Map<Integer, OperationClaim> bySlot = operations.get(centerId);
+        if (bySlot == null) {
+            return false;
+        }
+        OperationClaim claim = bySlot.get(slot);
+        return claim != null && !claim.ownerId().equals(viewerId);
+    }
+
+    private boolean isSlotReservedOrClaimed(UUID centerId, int slot) {
+        Map<Integer, HeldSlot> res = reservations.get(centerId);
+        if (res != null && res.containsKey(slot)) {
+            return true;
+        }
+        Map<Integer, OperationClaim> ops = operations.get(centerId);
+        return ops != null && ops.containsKey(slot);
+    }
+
+    private Set<Integer> reservedSlotsFor(MusicCenterMenu menu) {
+        Set<Integer> slots = new HashSet<>();
+        Map<Integer, HeldSlot> reserved = reservations.get(menu.centerId());
+        if (reserved != null) {
+            for (Map.Entry<Integer, HeldSlot> entry : reserved.entrySet()) {
+                if (!entry.getValue().ownerId().equals(menu.viewerId())) {
+                    slots.add(entry.getKey());
+                }
+            }
+        }
+        Map<Integer, OperationClaim> claimed = operations.get(menu.centerId());
+        if (claimed != null) {
+            for (Map.Entry<Integer, OperationClaim> entry : claimed.entrySet()) {
+                if (!entry.getValue().ownerId().equals(menu.viewerId())) {
+                    slots.add(entry.getKey());
+                }
+            }
+        }
+        return slots;
     }
 
     private List<MusicCenterMenu> menusForCenter(UUID centerId) {
@@ -939,16 +2310,49 @@ public final class MusicCenterMenuManager {
             return;
         }
         removeMenu(menu);
-        menu.markClosed();
         Player player = plugin.getServer().getPlayer(menu.viewerId());
-        if (player != null && player.isOnline()
-                && player.getOpenInventory().getTopInventory().getHolder() == menu) {
-            player.closeInventory();
+        if (player != null) {
+            detachSession(player, menu, true);
+        } else if (menu.isBusy() && menu.pendingInsert() != null) {
+            menu.markClosed();
+            menu.setCursorManaged(false);
+        } else {
+            finishDetachedSession(null, menu);
         }
     }
 
     private void removeMenu(MusicCenterMenu menu) {
         menusByPlayer.remove(menu.viewerId(), menu);
+    }
+
+    private static boolean isSingleSupportedDisc(ItemStack stack) {
+        return MusicCenterDiscEligibility.isSupportedDisc(stack) && stack.getAmount() == 1;
+    }
+
+    private static boolean isEmpty(ItemStack stack) {
+        return stack == null || stack.getType().isAir();
+    }
+
+    private static ItemStack safeCursor(Player player) {
+        try {
+            return player.getItemOnCursor();
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    private static boolean matchesAny(ItemStack stack, byte[] snapshot) {
+        if (snapshot == null) {
+            return isEmpty(stack);
+        }
+        if (isEmpty(stack)) {
+            return false;
+        }
+        try {
+            return Arrays.equals(MusicCenterItemCodec.serialize(stack), snapshot);
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     private void sendMessage(Player player, Lang lang, String... replacements) {
@@ -970,5 +2374,24 @@ public final class MusicCenterMenuManager {
     private static Component component(String legacyText) {
         return LegacyComponentSerializer.legacyAmpersand().deserialize(legacyText)
                 .decorationIfAbsent(TextDecoration.ITALIC, TextDecoration.State.FALSE);
+    }
+
+    private record HeldSlot(UUID ownerId, UUID discId) {
+    }
+
+    private record DeferredPendingReturn(UUID journalId, byte[] itemData, String reason) {
+        DeferredPendingReturn {
+            Objects.requireNonNull(journalId, "journalId");
+            Objects.requireNonNull(itemData, "itemData");
+            itemData = itemData.clone();
+        }
+
+        @Override
+        public byte[] itemData() {
+            return itemData.clone();
+        }
+    }
+
+    private record OperationClaim(UUID ownerId, String action) {
     }
 }

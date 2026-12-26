@@ -251,6 +251,121 @@ class MusicCenterPlayerExchangeTest {
         assertNotEquals("Exchange already in progress", second.message());
     }
 
+    @Test
+    void withdrawToSlotReplacing_commitRejected_disputesAndReportsUncertainOutcome() {
+        UUID centerId = UUID.randomUUID();
+        ItemStack centerDisc = new ItemStack(Material.MUSIC_DISC_CAT);
+        ItemStack replaced = new ItemStack(Material.STONE, 4);
+        when(inventory.getItem(1)).thenReturn(replaced);
+        JournalEntry operation = operation(JournalOperationType.WITHDRAW, centerId, 0, null,
+                new JournalItem(UUID.randomUUID(), 0, MusicCenterItemCodec.serialize(centerDisc)));
+        when(exchange.beginWithdraw(any(), any(), any(int.class)))
+                .thenReturn(new ExchangeResult(ExchangeStatus.OK, operation, null));
+        when(exchange.commitWithdraw(operation.id()))
+                .thenReturn(new ExchangeResult(ExchangeStatus.REJECTED_INVALID, operation, "late rejection"));
+        when(manager.scheduleOnGameThread(any(), anyString(), any())).thenAnswer(invocation -> {
+            Runnable task = invocation.getArgument(2);
+            task.run();
+            return true;
+        });
+
+        ExchangeResult result = playerExchange.withdrawToSlotReplacing(player, centerId, 0, 1).join();
+        assertEquals(ExchangeStatus.DISPUTED, result.status());
+        verify(inventory).setItem(1, centerDisc);
+        verify(player).setItemOnCursor(any(ItemStack.class));
+        verify(exchange).disputeOperation(operation.id(),
+                "Withdrawal confirmation failed: REJECTED_INVALID late rejection");
+    }
+
+    @Test
+    void withdrawToSlotReplacing_inactiveMenuSession_rollsBackWithoutTouchingInventoryOrCursor() {
+        UUID centerId = UUID.randomUUID();
+        ItemStack centerDisc = new ItemStack(Material.MUSIC_DISC_CAT);
+        ItemStack replaced = new ItemStack(Material.STONE, 4);
+        when(inventory.getItem(1)).thenReturn(replaced);
+        JournalEntry operation = operation(JournalOperationType.WITHDRAW, centerId, 0, null,
+                new JournalItem(UUID.randomUUID(), 0, MusicCenterItemCodec.serialize(centerDisc)));
+        when(exchange.beginWithdraw(any(), any(), any(int.class)))
+                .thenReturn(new ExchangeResult(ExchangeStatus.OK, operation, null));
+        when(exchange.rollbackWithdraw(any(), anyString()))
+                .thenReturn(new ExchangeResult(ExchangeStatus.OK, operation, null));
+        when(manager.scheduleOnGameThread(any(), anyString(), any())).thenAnswer(invocation -> {
+            Runnable task = invocation.getArgument(2);
+            task.run();
+            return true;
+        });
+        MusicCenterMenu menu = mock(MusicCenterMenu.class);
+
+        ExchangeResult result = playerExchange.withdrawToSlotReplacing(player, centerId, 0, 1, menu).join();
+        assertEquals(ExchangeStatus.REJECTED_CENTER_NOT_READY, result.status());
+        verify(inventory, never()).setItem(any(int.class), any());
+        verify(player, never()).setItemOnCursor(any());
+        verify(exchange).rollbackWithdraw(operation.id(),
+                "Music center session or cursor changed before replacement withdrawal");
+    }
+
+    @Test
+    void movePendingSwap_inactiveMenuSession_rejectedBeforeCommit() {
+        UUID centerId = UUID.randomUUID();
+        MusicCenterMenu menu = mock(MusicCenterMenu.class);
+        UUID pendingJournal = UUID.randomUUID();
+        UUID discId = UUID.randomUUID();
+
+        ExchangeResult result = playerExchange.movePendingSwap(player, centerId, 0, 1,
+                pendingJournal, discId, menu).join();
+
+        assertEquals(ExchangeStatus.REJECTED_INVALID, result.status());
+        verify(exchange, never()).commitReplacementMove(any(), any(), any(int.class));
+    }
+
+    @Test
+    void withdrawToSlotReplacing_replacedPlayerSession_rollsBackWithoutTouchingNewPlayer() {
+        UUID centerId = UUID.randomUUID();
+        UUID playerId = UUID.randomUUID();
+        Player oldPlayer = mock(Player.class);
+        PlayerInventory oldInventory = mock(PlayerInventory.class);
+        when(oldPlayer.getUniqueId()).thenReturn(playerId);
+        when(oldPlayer.isOnline()).thenReturn(true);
+        when(oldPlayer.getInventory()).thenReturn(oldInventory);
+        when(oldPlayer.getLocation()).thenReturn(new Location(null, 0, 0, 0));
+        ItemStack centerDisc = new ItemStack(Material.MUSIC_DISC_CAT);
+        ItemStack replaced = new ItemStack(Material.STONE, 4);
+        when(oldInventory.getItem(1)).thenReturn(replaced);
+        JournalEntry operation = operation(JournalOperationType.WITHDRAW, centerId, 0, null,
+                new JournalItem(UUID.randomUUID(), 0, MusicCenterItemCodec.serialize(centerDisc)));
+        when(exchange.beginWithdraw(any(), any(), any(int.class)))
+                .thenReturn(new ExchangeResult(ExchangeStatus.OK, operation, null));
+        when(exchange.rollbackWithdraw(any(), anyString()))
+                .thenReturn(new ExchangeResult(ExchangeStatus.OK, operation, null));
+        Player newPlayer = mock(Player.class);
+        java.util.concurrent.atomic.AtomicReference<Player> currentPlayer = new java.util.concurrent.atomic.AtomicReference<>(oldPlayer);
+        java.util.concurrent.atomic.AtomicReference<Runnable> scheduled = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicInteger scheduleCalls = new java.util.concurrent.atomic.AtomicInteger();
+        when(manager.scheduleOnGameThread(any(), anyString(), any())).thenAnswer(invocation -> {
+            Runnable task = invocation.getArgument(2);
+            if (scheduleCalls.getAndIncrement() == 0) {
+                scheduled.set(task);
+            } else {
+                task.run();
+            }
+            return true;
+        });
+        MusicCenterPlayerExchange exchangeWithRelog =
+                new MusicCenterPlayerExchange(manager, exchange, logger, id -> currentPlayer.get());
+
+        CompletableFuture<ExchangeResult> future =
+                exchangeWithRelog.withdrawToSlotReplacing(oldPlayer, centerId, 0, 1);
+        currentPlayer.set(newPlayer);
+        scheduled.get().run();
+
+        ExchangeResult result = future.join();
+        assertEquals(ExchangeStatus.REJECTED_NOT_FOUND, result.status());
+        verify(oldInventory, never()).setItem(any(int.class), any());
+        verify(newPlayer, never()).saveData();
+        verify(newPlayer, never()).setItemOnCursor(any());
+        verify(exchange).rollbackWithdraw(operation.id(), "Player left before withdrawal");
+    }
+
     private static JournalEntry operation(JournalOperationType type, UUID centerId, Integer sourceSlot,
                                           Integer targetSlot, JournalItem... items) {
         long now = System.currentTimeMillis();
