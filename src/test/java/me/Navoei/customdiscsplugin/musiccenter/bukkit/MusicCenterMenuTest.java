@@ -23,6 +23,7 @@ import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.inventory.meta.components.CustomModelDataComponent;
+import org.bukkit.persistence.PersistentDataType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -116,7 +117,8 @@ class MusicCenterMenuTest {
         assertNotNull(previous);
         assertEquals(Material.ARROW, previous.getType());
         assertEquals("Назад", plainName(previous));
-        assertEquals(List.of("Вернуться назад по истории воспроизведения."), plainLore(previous));
+        assertEquals(List.of("Предыдущая пластинка по кругу. В перемешивании — назад по истории."),
+                plainLore(previous));
 
         ItemStack playStop = inventory.getItem(40);
         assertNotNull(playStop);
@@ -128,7 +130,8 @@ class MusicCenterMenuTest {
         assertNotNull(next);
         assertEquals(Material.ARROW, next.getType());
         assertEquals("Далее", plainName(next));
-        assertEquals(List.of("Включить следующую пластинку в очереди."), plainLore(next));
+        assertEquals(List.of("Следующая пластинка по кругу. В перемешивании — вперёд по истории, затем случайная."),
+                plainLore(next));
 
         ItemStack repeat = inventory.getItem(43);
         assertNotNull(repeat);
@@ -514,6 +517,24 @@ class MusicCenterMenuTest {
     }
 
     @Test
+    void render_titlePlaceholder_sameAtPlayingAndStoppedForCustomFilename() {
+        DiscRecord disc = customDisc(0, "track.mp3");
+        CenterSession session = session(List.of(disc));
+
+        MusicCenterMenu stopped = render(session,
+                status(false, disc.id(), null, false, RepeatMode.OFF, List.of(disc.id())));
+        assertEquals(List.of("Трек: track.mp3", "Номер: 1/1",
+                "Запустить воспроизведение с выбранной пластинки.", addHint()),
+                plainLore(stopped.getInventory().getItem(40)));
+
+        MusicCenterMenu playing = render(session,
+                status(true, disc.id(), "track.mp3", false, RepeatMode.OFF, List.of(disc.id())));
+        assertEquals(List.of("Трек: track.mp3", "Номер: 1/1",
+                "Остановить воспроизведение без смены пластинки.", addHint()),
+                plainLore(playing.getInventory().getItem(40)));
+    }
+
+    @Test
     void langFiles_enAndRu_haveSameKeysAndPlaceholders() {
         YamlConfiguration english = loadLang("en");
         YamlConfiguration russian = loadLang("ru");
@@ -670,6 +691,17 @@ class MusicCenterMenuTest {
         assertNotNull(meta);
         meta.displayName(Component.text(name));
         meta.lore(List.of(Component.text(lore)));
+        stack.setItemMeta(meta);
+        byte[] bytes = MusicCenterItemCodec.serialize(stack);
+        return new DiscRecord(UUID.randomUUID(), centerId, slot, bytes, 1L, 1L);
+    }
+
+    private DiscRecord customDisc(int slot, String filename) {
+        ItemStack stack = new ItemStack(Material.MUSIC_DISC_CAT);
+        ItemMeta meta = stack.getItemMeta();
+        assertNotNull(meta);
+        meta.getPersistentDataContainer().set(new NamespacedKey("customdiscs", "customdisc"),
+                PersistentDataType.STRING, filename);
         stack.setItemMeta(meta);
         byte[] bytes = MusicCenterItemCodec.serialize(stack);
         return new DiscRecord(UUID.randomUUID(), centerId, slot, bytes, 1L, 1L);

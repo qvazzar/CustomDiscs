@@ -19,7 +19,6 @@ import me.Navoei.customdiscsplugin.musiccenter.RepeatMode;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.TextDecoration;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
-import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 
 import org.bukkit.Location;
 import org.bukkit.NamespacedKey;
@@ -1908,7 +1907,7 @@ public final class MusicCenterMenuManager {
     }
 
     void render(MusicCenterMenu menu, Player player, CenterSession session) {
-        render(menu, player, session, playback, logger, reservedSlotsFor(menu), guiConfig);
+        render(menu, player, session, playback, logger, reservedSlotsFor(menu), guiConfig, plugin);
     }
 
     static void render(MusicCenterMenu menu, Player player, CenterSession session,
@@ -1924,6 +1923,12 @@ public final class MusicCenterMenuManager {
     static void render(MusicCenterMenu menu, Player player, CenterSession session,
                        MusicCenterPlaybackManager playback, Logger logger, Set<Integer> reservedSlots,
                        MusicCenterGuiConfig config) {
+        render(menu, player, session, playback, logger, reservedSlots, config, null);
+    }
+
+    private static void render(MusicCenterMenu menu, Player player, CenterSession session,
+                               MusicCenterPlaybackManager playback, Logger logger, Set<Integer> reservedSlots,
+                               MusicCenterGuiConfig config, CustomDiscs plugin) {
         if (menu.isClosed()) {
             return;
         }
@@ -1948,7 +1953,7 @@ public final class MusicCenterMenuManager {
         int currentIndex = currentId == null ? -1 : status.order().indexOf(currentId);
         int position = currentIndex < 0 ? 0 : currentIndex + 1;
         int total = status.order().size();
-        String currentTitle = currentTitle(status, discsById, logger, config);
+        String currentTitle = currentTitle(status, discsById, logger, config, plugin);
         Map<String, String> placeholders = placeholders(config, status, currentTitle, position, total);
         Set<String> missingPlaceholders = missingPlaceholders(currentTitle, position, total);
 
@@ -1992,7 +1997,7 @@ public final class MusicCenterMenuManager {
     }
 
     private static String currentTitle(CenterPlaybackStatus status, Map<UUID, DiscRecord> discsById, Logger logger,
-                                       MusicCenterGuiConfig config) {
+                                       MusicCenterGuiConfig config, CustomDiscs plugin) {
         UUID currentId = status.currentDiscId();
         if (currentId == null) {
             return null;
@@ -2002,7 +2007,7 @@ public final class MusicCenterMenuManager {
             return title;
         }
         DiscRecord disc = discsById.get(currentId);
-        return disc == null ? config.disc().unknownTitle() : discTitle(disc, logger, config);
+        return disc == null ? config.disc().unknownTitle() : discTitle(disc, logger, config, plugin);
     }
 
     private static Map<String, String> placeholders(MusicCenterGuiConfig config, CenterPlaybackStatus status,
@@ -2257,29 +2262,15 @@ public final class MusicCenterMenuManager {
         copy.setItemMeta(meta);
     }
 
-    private static String discTitle(DiscRecord disc, Logger logger, MusicCenterGuiConfig config) {
+    private static String discTitle(DiscRecord disc, Logger logger, MusicCenterGuiConfig config,
+                                    CustomDiscs plugin) {
         try {
             ItemStack stack = MusicCenterItemCodec.deserialize(disc.itemData());
             if (stack == null || stack.getType().isAir()) {
                 return config.disc().unknownTitle();
             }
-            ItemMeta meta = stack.getItemMeta();
-            if (meta != null) {
-                if (meta.lore() != null && !meta.lore().isEmpty()) {
-                    String fromLore = PlainTextComponentSerializer.plainText()
-                            .serialize(meta.lore().getFirst()).trim();
-                    if (!fromLore.isEmpty()) {
-                        return fromLore;
-                    }
-                }
-                if (meta.displayName() != null) {
-                    String fromName = PlainTextComponentSerializer.plainText()
-                            .serialize(meta.displayName()).trim();
-                    if (!fromName.isEmpty()) {
-                        return fromName;
-                    }
-                }
-            }
+            return MusicCenterTrackResolver.resolveTitle(plugin, stack, stack.getItemMeta(),
+                    config.disc().unknownTitle());
         } catch (RuntimeException e) {
             logger.fine("Failed to read title for music center disc " + disc.id() + ": " + e.getMessage());
         }

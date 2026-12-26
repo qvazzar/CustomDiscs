@@ -46,9 +46,9 @@ public record MusicCenterGuiConfig(String title, Labels labels, Map<ControlState
                 "Один трек");
         EnumMap<ControlState, ItemTemplate> items = new EnumMap<>(ControlState.class);
         items.put(ControlState.PREVIOUS, template(Material.ARROW, "&eНазад", false,
-                "&7Вернуться назад по истории воспроизведения."));
+                "&7Предыдущая пластинка по кругу. В перемешивании — назад по истории."));
         items.put(ControlState.NEXT, template(Material.ARROW, "&eДалее", false,
-                "&7Включить следующую пластинку в очереди."));
+                "&7Следующая пластинка по кругу. В перемешивании — вперёд по истории, затем случайная."));
         String addHint = "&7Держи пластинку на курсоре, положи её в фонотеку или нажми Shift+ЛКМ по ней в инвентаре.";
         items.put(ControlState.PLAY, template(Material.LIME_DYE, "&aПуск", false,
                 "&7Трек: &f%title%",

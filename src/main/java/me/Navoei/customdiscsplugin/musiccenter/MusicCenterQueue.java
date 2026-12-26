@@ -20,9 +20,12 @@ import java.util.UUID;
  * <p>
  * The initial order is read from the non-empty slots left to right, top to bottom, which is the ascending slot
  * order. Reordering only changes the order for the next transition; the current disc keeps playing.
- * {@link RepeatMode#ONE} only repeats the current disc on a natural end. Manual transitions and removals work with
- * every repeat mode: any non-stopping repeat mode wraps or starts a new shuffle cycle when the sequence is
- * exhausted.
+ * <p>
+ * Manual previous and next transitions cycle through occupied slots regardless of the repeat mode. In shuffle mode,
+ * previous moves back through history, next first replays the traversed history forward and then picks random discs
+ * without repeats, starting a new cycle manually even when repeat is off. The natural end of a disc keeps the regular
+ * {@link RepeatMode} rules: {@link RepeatMode#ONE} repeats only on a natural end, while off and queue modes follow
+ * the remaining shuffle cycle or the slot order.
  */
 public final class MusicCenterQueue {
 
@@ -33,6 +36,7 @@ public final class MusicCenterQueue {
 
     private final List<Entry> entries = new ArrayList<>();
     private final Deque<UUID> history = new ArrayDeque<>();
+    private final Deque<UUID> forwardHistory = new ArrayDeque<>();
     private final List<UUID> shuffleRemaining = new ArrayList<>();
     private final Set<UUID> failedInPass = new LinkedHashSet<>();
     private final Random random;
@@ -105,6 +109,7 @@ public final class MusicCenterQueue {
             return true;
         }
         failedInPass.clear();
+        forwardHistory.clear();
         currentId = null;
         if (entries.isEmpty()) {
             return true;
@@ -184,6 +189,7 @@ public final class MusicCenterQueue {
         }
         currentId = discId;
         shuffleRemaining.remove(discId);
+        forwardHistory.clear();
         failedInPass.clear();
         return Optional.of(discId);
     }
@@ -210,6 +216,7 @@ public final class MusicCenterQueue {
             pushHistory(previous);
         }
         currentId = next;
+        forwardHistory.clear();
         failedInPass.clear();
         return Optional.of(next);
     }
@@ -227,19 +234,30 @@ public final class MusicCenterQueue {
             failedInPass.clear();
             return Optional.of(currentId);
         }
-        return advance();
+        return advanceNatural();
     }
 
     /**
-     * Handles a manual next transition. Works with every repeat mode instead of repeating one disc.
+     * Handles a manual next transition. Cycles through occupied slots regardless of the repeat mode; in shuffle mode
+     * replays traversed history first and then starts a new shuffle cycle when the current cycle is exhausted.
      *
-     * @return the next current disc, or empty when playback stops
+     * @return the next current disc, or empty when the queue has no current disc
      */
     public Optional<UUID> skipToNext() {
         if (currentId == null) {
             return Optional.empty();
         }
-        return advance();
+        failedInPass.clear();
+        UUID next = shuffle ? nextShuffleManual() : nextLinearManual();
+        if (next == null) {
+            return Optional.empty();
+        }
+        if (!next.equals(currentId)) {
+            pushHistory(currentId);
+        }
+        currentId = next;
+        shuffleRemaining.remove(next);
+        return Optional.of(next);
     }
 
     /**
@@ -253,6 +271,7 @@ public final class MusicCenterQueue {
         }
         failedInPass.add(currentId);
         shuffleRemaining.remove(currentId);
+        forwardHistory.clear();
         if (failedInPass.size() >= entries.size()) {
             currentId = null;
             failedInPass.clear();
@@ -270,22 +289,27 @@ public final class MusicCenterQueue {
     }
 
     /**
-     * Goes back in history, skipping discs that were removed from the queue.
+     * Goes back to the previous disc, skipping discs that were removed from the queue. In shuffle mode this walks
+     * back through the playback history first; in slot order it cycles through occupied slots regardless of repeat.
      *
-     * @return the previous disc, or empty if history has no valid disc
+     * @return the previous disc, or empty when the queue is empty
      */
     public Optional<UUID> previous() {
-        while (!history.isEmpty()) {
-            UUID candidate = history.removeLast();
-            if (candidate.equals(currentId) || !contains(candidate)) {
-                continue;
-            }
-            currentId = candidate;
-            shuffleRemaining.remove(candidate);
-            failedInPass.clear();
-            return Optional.of(candidate);
+        if (entries.isEmpty()) {
+            return Optional.empty();
         }
-        return Optional.empty();
+        UUID previous = currentId;
+        UUID candidate = shuffle ? previousShuffle() : previousLinear();
+        if (candidate == null) {
+            return Optional.empty();
+        }
+        if (shuffle && previous != null && !previous.equals(candidate)) {
+            pushForward(previous);
+        }
+        currentId = candidate;
+        shuffleRemaining.remove(candidate);
+        failedInPass.clear();
+        return Optional.of(candidate);
     }
 
     public void setRepeatMode(RepeatMode repeatMode) {
@@ -305,6 +329,7 @@ public final class MusicCenterQueue {
         }
         this.shuffle = shuffle;
         shuffleRemaining.clear();
+        forwardHistory.clear();
         if (shuffle) {
             for (Entry entry : entries) {
                 if (currentId == null || !entry.id().equals(currentId)) {
@@ -352,22 +377,25 @@ public final class MusicCenterQueue {
         return entries.isEmpty();
     }
 
-    private Optional<UUID> advance() {
+    private Optional<UUID> advanceNatural() {
         failedInPass.clear();
-        UUID next = shuffle ? nextShuffle() : nextLinear();
+        UUID next = shuffle ? nextShuffleNatural() : nextLinearNatural();
         if (next == null) {
             pushHistory(currentId);
             currentId = null;
+            forwardHistory.clear();
             return Optional.empty();
         }
         if (!next.equals(currentId)) {
             pushHistory(currentId);
         }
         currentId = next;
+        shuffleRemaining.remove(next);
+        forwardHistory.clear();
         return Optional.of(next);
     }
 
-    private UUID nextLinear() {
+    private UUID nextLinearNatural() {
         int currentIndex = indexOf(currentId);
         if (currentIndex < 0) {
             return null;
@@ -381,13 +409,63 @@ public final class MusicCenterQueue {
         return entries.getFirst().id();
     }
 
-    private UUID nextShuffle() {
-        if (!shuffleRemaining.isEmpty()) {
-            return shuffleRemaining.remove(random.nextInt(shuffleRemaining.size()));
+    private UUID nextLinearManual() {
+        int currentIndex = indexOf(currentId);
+        if (currentIndex < 0) {
+            return null;
+        }
+        return entries.get((currentIndex + 1) % entries.size()).id();
+    }
+
+    private UUID previousLinear() {
+        int currentIndex = indexOf(currentId);
+        if (currentIndex < 0) {
+            return entries.getLast().id();
+        }
+        return entries.get((currentIndex - 1 + entries.size()) % entries.size()).id();
+    }
+
+    private UUID previousShuffle() {
+        while (!history.isEmpty()) {
+            UUID candidate = history.removeLast();
+            if (candidate.equals(currentId) || !contains(candidate)) {
+                continue;
+            }
+            return candidate;
+        }
+        return previousLinear();
+    }
+
+    private UUID nextShuffleNatural() {
+        while (!shuffleRemaining.isEmpty()) {
+            UUID candidate = shuffleRemaining.remove(random.nextInt(shuffleRemaining.size()));
+            if (!candidate.equals(currentId) && contains(candidate)) {
+                return candidate;
+            }
         }
         if (repeatMode == RepeatMode.OFF) {
             return null;
         }
+        return pickNewShuffleCycle();
+    }
+
+    private UUID nextShuffleManual() {
+        while (!forwardHistory.isEmpty()) {
+            UUID candidate = forwardHistory.removeFirst();
+            if (!candidate.equals(currentId) && contains(candidate)) {
+                return candidate;
+            }
+        }
+        while (!shuffleRemaining.isEmpty()) {
+            UUID candidate = shuffleRemaining.remove(random.nextInt(shuffleRemaining.size()));
+            if (!candidate.equals(currentId) && contains(candidate)) {
+                return candidate;
+            }
+        }
+        return pickNewShuffleCycle();
+    }
+
+    private UUID pickNewShuffleCycle() {
         List<UUID> candidates = new ArrayList<>();
         for (Entry entry : entries) {
             UUID id = entry.id();
@@ -412,8 +490,11 @@ public final class MusicCenterQueue {
     }
 
     private UUID nextShuffleAfterRemoval() {
-        if (!shuffleRemaining.isEmpty()) {
-            return shuffleRemaining.remove(random.nextInt(shuffleRemaining.size()));
+        while (!shuffleRemaining.isEmpty()) {
+            UUID candidate = shuffleRemaining.remove(random.nextInt(shuffleRemaining.size()));
+            if (contains(candidate)) {
+                return candidate;
+            }
         }
         if (repeatMode == RepeatMode.OFF) {
             return null;
@@ -504,6 +585,19 @@ public final class MusicCenterQueue {
         history.addLast(discId);
         while (history.size() > MAX_HISTORY_SIZE) {
             history.removeFirst();
+        }
+    }
+
+    private void pushForward(UUID discId) {
+        if (discId == null) {
+            return;
+        }
+        if (!forwardHistory.isEmpty() && forwardHistory.peekFirst().equals(discId)) {
+            return;
+        }
+        forwardHistory.addFirst(discId);
+        while (forwardHistory.size() > MAX_HISTORY_SIZE) {
+            forwardHistory.removeLast();
         }
     }
 

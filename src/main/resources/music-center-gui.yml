@@ -53,7 +53,7 @@ items:
     item_model: ''
     custom_model_data:
     lore:
-      - '&7Вернуться назад по истории воспроизведения.'
+      - '&7Предыдущая пластинка по кругу. В перемешивании — назад по истории.'
     glint: false
   next:
     material: ARROW
@@ -61,7 +61,7 @@ items:
     item_model: ''
     custom_model_data:
     lore:
-      - '&7Включить следующую пластинку в очереди.'
+      - '&7Следующая пластинка по кругу. В перемешивании — вперёд по истории, затем случайная.'
     glint: false
   play:
     material: LIME_DYE

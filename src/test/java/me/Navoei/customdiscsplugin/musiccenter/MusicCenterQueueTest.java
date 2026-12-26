@@ -112,12 +112,8 @@ class MusicCenterQueueTest {
                     assertEquals(Optional.of(id(1)), queue.current());
                 }
 
-                Optional<UUID> manual = queue.skipToNext();
-                if (mode == RepeatMode.OFF) {
-                    assertTrue(manual.isEmpty());
-                } else {
-                    assertEquals(Optional.of(id(1)), manual);
-                }
+                assertEquals(Optional.of(id(1)), queue.skipToNext());
+                assertEquals(Optional.of(id(1)), queue.previous());
             }
         }
     }
@@ -403,7 +399,7 @@ class MusicCenterQueueTest {
     }
 
     @Test
-    void select_recordsHistoryAndPreviousReturnsInReverseOrder() {
+    void select_previousCyclesOccupiedSlotsRegardlessOfHistory() {
         MusicCenterQueue queue = new MusicCenterQueue(threeDiscs(), RepeatMode.OFF, false, new Random(1));
 
         assertEquals(Optional.of(id(1)), queue.select(id(1)));
@@ -413,8 +409,9 @@ class MusicCenterQueueTest {
 
         assertEquals(Optional.of(id(2)), queue.previous());
         assertEquals(Optional.of(id(1)), queue.previous());
-        assertTrue(queue.previous().isEmpty());
-        assertEquals(Optional.of(id(1)), queue.current());
+        assertEquals(Optional.of(id(3)), queue.previous());
+        assertEquals(Optional.of(id(2)), queue.previous());
+        assertEquals(Optional.of(id(2)), queue.current());
     }
 
     @Test
@@ -441,7 +438,7 @@ class MusicCenterQueueTest {
     }
 
     @Test
-    void history_skipsRemovedDiscs() {
+    void previous_linearSkipsRemovedDiscs() {
         MusicCenterQueue queue = new MusicCenterQueue(threeDiscs(), RepeatMode.QUEUE, false, new Random(1));
         queue.select(id(1));
         queue.select(id(2));
@@ -449,7 +446,7 @@ class MusicCenterQueueTest {
         assertTrue(queue.removeDisc(id(2)));
 
         assertEquals(Optional.of(id(1)), queue.previous());
-        assertTrue(queue.previous().isEmpty());
+        assertEquals(Optional.of(id(3)), queue.previous());
     }
 
     @Test
@@ -610,6 +607,123 @@ class MusicCenterQueueTest {
 
         assertEquals(List.of(id(3), id(1), id(2)), queue.orderedIds());
         assertEquals(Optional.of(id(2)), queue.current());
+        assertEquals(Optional.of(id(1)), queue.previous());
+    }
+
+    @Test
+    void manualLinearTransitions_cycleOccupiedSlotsForEveryRepeatMode() {
+        for (RepeatMode mode : RepeatMode.values()) {
+            MusicCenterQueue queue = new MusicCenterQueue(threeDiscs(), mode, false, new Random(1));
+            assertEquals(Optional.of(id(1)), queue.start());
+            assertEquals(Optional.of(id(2)), queue.skipToNext());
+            assertEquals(Optional.of(id(3)), queue.skipToNext());
+            assertEquals(Optional.of(id(1)), queue.skipToNext());
+            assertEquals(Optional.of(id(3)), queue.previous());
+            assertEquals(Optional.of(id(2)), queue.previous());
+            assertEquals(Optional.of(id(1)), queue.previous());
+
+            assertEquals(Optional.of(id(3)), queue.select(id(3)));
+            assertEquals(Optional.of(id(1)), queue.skipToNext());
+            assertEquals(Optional.of(id(3)), queue.previous());
+        }
+    }
+
+    @Test
+    void manualTransitions_singleDiscCycleForEveryRepeatModeAndShuffle() {
+        for (RepeatMode mode : RepeatMode.values()) {
+            for (boolean shuffle : new boolean[]{false, true}) {
+                MusicCenterQueue queue = new MusicCenterQueue(
+                        List.of(disc(id(1), 0, "a")), mode, shuffle, new Random(1));
+                assertEquals(Optional.of(id(1)), queue.select(id(1)));
+                assertEquals(Optional.of(id(1)), queue.skipToNext());
+                assertEquals(Optional.of(id(1)), queue.previous());
+                assertEquals(Optional.of(id(1)), queue.current());
+            }
+        }
+    }
+
+    @Test
+    void shuffle_manualTransitions_replayForwardHistoryThenStartNewCycleEvenRepeatOff() {
+        MusicCenterQueue queue = new MusicCenterQueue(threeDiscs(), RepeatMode.OFF, true, new Random(7));
+        UUID first = queue.start().orElseThrow();
+        UUID second = queue.skipToNext().orElseThrow();
+        UUID third = queue.skipToNext().orElseThrow();
+        assertEquals(Set.of(id(1), id(2), id(3)), new LinkedHashSet<>(List.of(first, second, third)));
+
+        assertEquals(Optional.of(second), queue.previous());
+        assertEquals(Optional.of(first), queue.previous());
+        assertEquals(Optional.of(second), queue.skipToNext());
+        assertEquals(Optional.of(third), queue.skipToNext());
+
+        UUID nextCycleFirst = queue.skipToNext().orElseThrow();
+        assertNotEquals(third, nextCycleFirst);
+        Set<UUID> nextCycle = new LinkedHashSet<>();
+        nextCycle.add(nextCycleFirst);
+        nextCycle.add(queue.skipToNext().orElseThrow());
+        nextCycle.add(queue.skipToNext().orElseThrow());
+        assertEquals(Set.of(id(1), id(2), id(3)), nextCycle);
+    }
+
+    @Test
+    void shuffle_previousAndForwardReplay_skipRemovedDiscs() {
+        MusicCenterQueue queue = new MusicCenterQueue(threeDiscs(), RepeatMode.OFF, true, new Random(7));
+        UUID first = queue.start().orElseThrow();
+        UUID second = queue.skipToNext().orElseThrow();
+        UUID third = queue.skipToNext().orElseThrow();
+        assertEquals(Optional.of(second), queue.previous());
+        assertEquals(Optional.of(first), queue.previous());
+
+        assertTrue(queue.removeDisc(second));
+        assertEquals(Optional.of(third), queue.skipToNext());
+        assertEquals(Optional.of(first), queue.skipToNext());
+
+        MusicCenterQueue historyQueue = new MusicCenterQueue(threeDiscs(), RepeatMode.OFF, true, new Random(7));
+        UUID historyFirst = historyQueue.start().orElseThrow();
+        UUID historySecond = historyQueue.skipToNext().orElseThrow();
+        historyQueue.skipToNext().orElseThrow();
+        assertTrue(historyQueue.removeDisc(historySecond));
+        assertEquals(Optional.of(historyFirst), historyQueue.previous());
+    }
+
+    @Test
+    void shuffle_select_clearsStaleForwardHistory() {
+        MusicCenterQueue queue = new MusicCenterQueue(threeDiscs(), RepeatMode.OFF, true, new Random(7));
+        UUID first = queue.start().orElseThrow();
+        UUID second = queue.skipToNext().orElseThrow();
+        UUID third = queue.skipToNext().orElseThrow();
+        assertEquals(Optional.of(second), queue.previous());
+        assertEquals(Optional.of(first), queue.previous());
+
+        assertEquals(Optional.of(second), queue.select(second));
+        UUID selectedNext = queue.skipToNext().orElseThrow();
+        assertEquals(third, selectedNext);
+    }
+
+    @Test
+    void shuffle_naturalFinish_keepsRepeatOffRulesInsteadOfForwardHistory() {
+        MusicCenterQueue queue = new MusicCenterQueue(threeDiscs(), RepeatMode.OFF, true, new Random(7));
+        UUID first = queue.start().orElseThrow();
+        UUID second = queue.finishCurrent().orElseThrow();
+        UUID unplayed = Set.of(id(1), id(2), id(3)).stream()
+                .filter(candidate -> !candidate.equals(first) && !candidate.equals(second))
+                .findFirst()
+                .orElseThrow();
+
+        assertEquals(Optional.of(first), queue.previous());
+        assertEquals(Optional.of(unplayed), queue.finishCurrent());
+        assertTrue(queue.finishCurrent().isEmpty());
+        assertTrue(queue.current().isEmpty());
+    }
+
+    @Test
+    void shuffle_previousWithoutHistory_cyclesOccupiedSlots() {
+        MusicCenterQueue queue = new MusicCenterQueue(
+                List.of(disc(id(1), 0, "a"), disc(id(2), 1, "b"), disc(id(3), 2, "c")),
+                RepeatMode.OFF, true, new Random(7));
+        assertEquals(Optional.of(id(1)), queue.select(id(1)));
+
+        assertEquals(Optional.of(id(3)), queue.previous());
+        assertEquals(Optional.of(id(2)), queue.previous());
         assertEquals(Optional.of(id(1)), queue.previous());
     }
 
