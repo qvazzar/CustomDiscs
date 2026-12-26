@@ -1,0 +1,154 @@
+# ============================================
+# CustomDiscs — music center GUI
+# ============================================
+# This file is shared by every player; client locale does not change it.
+# Text uses legacy '&' color codes and is parsed as a single legacy component.
+#
+# Supported placeholders:
+#   %title%      current/selected track title
+#   %position%   1-based position in the playback queue
+#   %total%      number of tracks in the playback queue
+#   %state%      shuffle label from labels.mode_enabled / labels.mode_disabled
+#   %mode%       active repeat label from labels.repeat_*
+#   %mode_off%   labels.repeat_off
+#   %mode_all%   labels.repeat_all
+#   %mode_one%   labels.repeat_one
+#
+# Lore lines containing %title%, %position% or %total% are omitted when the
+# value is unavailable. In item names those placeholders expand to an empty
+# string. The title is rendered literally with '&' formatting. Unknown
+# placeholders are kept as written.
+#
+# Every item entry supports:
+#   material            Bukkit item material name (required)
+#   name                item display name
+#   item_model          optional namespaced key (e.g. minecraft:paper); empty disables it
+#   custom_model_data   optional integer; empty disables it
+#   lore                list of lore lines; may be an empty list []
+#   glint               optional enchantment glint override (true/false)
+#
+# Disc overrides are applied only to menu copies. Real discs stored in SQLite
+# keep their original material, name, item_model, custom_model_data and lore.
+# Leave a disc override empty (or lore: []) to keep the original value.
+
+# Menu inventory title.
+title: '&8Музыкальный центр'
+
+# Text labels used by placeholders and repeat status lines.
+labels:
+  mode_enabled: '&aВключено'
+  mode_disabled: '&cВыключено'
+  repeat_off: 'Выкл.'
+  repeat_all: 'Вся очередь'
+  repeat_one: 'Один трек'
+
+items:
+  previous:
+    material: ARROW
+    name: '&eНазад'
+    item_model: ''
+    custom_model_data:
+    lore:
+      - '&7Вернуться назад по истории воспроизведения.'
+    glint: false
+  next:
+    material: ARROW
+    name: '&eДалее'
+    item_model: ''
+    custom_model_data:
+    lore:
+      - '&7Включить следующую пластинку в очереди.'
+    glint: false
+  play:
+    material: LIME_DYE
+    name: '&aПуск'
+    item_model: ''
+    custom_model_data:
+    lore:
+      - '&7Трек: &f%title%'
+      - '&7Номер: &f%position%&7/&f%total%'
+      - '&7Запустить воспроизведение с выбранной пластинки.'
+      - '&7Держи пластинку на курсоре, положи её в фонотеку или нажми Shift+ЛКМ по ней в инвентаре.'
+    glint: false
+  stop:
+    material: RED_DYE
+    name: '&cСтоп'
+    item_model: ''
+    custom_model_data:
+    lore:
+      - '&7Трек: &f%title%'
+      - '&7Номер: &f%position%&7/&f%total%'
+      - '&7Остановить воспроизведение без смены пластинки.'
+      - '&7Держи пластинку на курсоре, положи её в фонотеку или нажми Shift+ЛКМ по ней в инвентаре.'
+    glint: false
+  shuffle_off:
+    material: SPECTRAL_ARROW
+    name: '&eПеремешивание: %state%'
+    item_model: ''
+    custom_model_data:
+    lore:
+      - '&7Переключить случайный порядок.'
+    glint: false
+  shuffle_on:
+    material: SPECTRAL_ARROW
+    name: '&eПеремешивание: %state%'
+    item_model: ''
+    custom_model_data:
+    lore:
+      - '&7Переключить случайный порядок.'
+    glint: true
+  repeat_off:
+    material: COMPARATOR
+    name: '&eПовтор'
+    item_model: ''
+    custom_model_data:
+    lore:
+      - '&7%mode_off%'
+      - '&7%mode_all%'
+      - '&7%mode_one%'
+      - '&7Изменить режим повтора.'
+    glint: false
+  repeat_all:
+    material: COMPARATOR
+    name: '&eПовтор'
+    item_model: ''
+    custom_model_data:
+    lore:
+      - '&7%mode_off%'
+      - '&a> %mode_all%'
+      - '&7%mode_one%'
+      - '&7Изменить режим повтора.'
+    glint: true
+  repeat_one:
+    material: COMPARATOR
+    name: '&eПовтор'
+    item_model: ''
+    custom_model_data:
+    lore:
+      - '&7%mode_off%'
+      - '&7%mode_all%'
+      - '&a> %mode_one%'
+      - '&7Изменить режим повтора.'
+    glint: true
+
+# Disc rendering in menu copies only.
+disc:
+  # Optional display overrides. Empty means keep the stored disc value.
+  material: ''
+  name: ''
+  item_model: ''
+  custom_model_data:
+  lore: []
+  # Appended lines for a playing disc and a disc reserved by another viewer.
+  current_mark: '&6Сейчас играет'
+  reserved_mark: '&cЗарезервировано другим игроком.'
+  # Hint lines appended to every disc copy.
+  hints:
+    - '&7ЛКМ: взять, положить или обменять.'
+    - '&7ПКМ: запустить пластинку или положить её.'
+    - '&7Shift+ЛКМ: переместить пластинку.'
+    - '&7Нажми Q: выбросить пластинку.'
+  # Glint override applied to the currently playing disc copy.
+  current_glint: true
+  # Name used when a stored disc or queue track cannot be identified.
+  unknown_title: 'Неизвестный трек'

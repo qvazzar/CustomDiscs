@@ -7,6 +7,8 @@ import me.Navoei.customdiscsplugin.event.HeadPlay;
 import me.Navoei.customdiscsplugin.event.HornPlay;
 import me.Navoei.customdiscsplugin.integration.OraxenIntegration;
 import me.Navoei.customdiscsplugin.language.Lang;
+import me.Navoei.customdiscsplugin.musiccenter.bukkit.MusicCenterGuiConfig;
+import me.Navoei.customdiscsplugin.musiccenter.bukkit.MusicCenterGuiConfigLoader;
 import me.Navoei.customdiscsplugin.musiccenter.bukkit.MusicCenterManager;
 import me.Navoei.customdiscsplugin.musiccenter.bukkit.MusicCenterMenuListener;
 import me.Navoei.customdiscsplugin.utils.ServerVersionChecker;
@@ -90,6 +92,9 @@ public final class CustomDiscs extends JavaPlugin {
 	private Listener oraxenIntegration;
 	@Nullable
 	private MusicCenterManager musicCenterManager;
+	@Nullable
+	private MusicCenterGuiConfigLoader guiConfigLoader;
+	private MusicCenterGuiConfig guiConfig = MusicCenterGuiConfig.defaults();
 	private Logger pluginLogger;
     private static boolean debugMode = false;
     private static Component[] helpMessage;
@@ -149,6 +154,7 @@ public final class CustomDiscs extends JavaPlugin {
 
 		musicCenterManager = new MusicCenterManager(this, pluginLogger);
 		musicCenterManager.initialize();
+		loadGuiConfig();
 
 		if (!new File(getDataFolder(), "models.yml").exists()) {
 			saveResource("models.yml", false);
@@ -429,8 +435,22 @@ public final class CustomDiscs extends JavaPlugin {
 			ModelSelectorManager.loadModels(getDataFolder(), pluginLogger);
 		}
 		loadLangs();
+		loadGuiConfig();
 		HandlerList.unregisterAll(this);
 		registerListeners();
+	}
+
+	private void loadGuiConfig() {
+		if (guiConfigLoader == null) {
+			guiConfigLoader = new MusicCenterGuiConfigLoader(
+					new File(getDataFolder(), MusicCenterGuiConfigLoader.FILE_NAME),
+					pluginLogger,
+					() -> getResource(MusicCenterGuiConfigLoader.FILE_NAME));
+		}
+		guiConfig = guiConfigLoader.load();
+		if (musicCenterManager != null && musicCenterManager.menuManager() != null) {
+			musicCenterManager.menuManager().setGuiConfig(guiConfig);
+		}
 	}
 
 	@Override
@@ -518,6 +538,13 @@ public final class CustomDiscs extends JavaPlugin {
 						message = referenceConfig.getString(entry.getPath());
 					}
 					rebuilt.set(entry.getPath(), message != null ? message : entry.getDefault());
+				}
+				// Keep keys from older or customized lang files instead of deleting them on reload.
+				for (String key : existingConfig.getKeys(true)) {
+					if (existingConfig.isConfigurationSection(key) || rebuilt.contains(key)) {
+						continue;
+					}
+					rebuilt.set(key, existingConfig.get(key));
 				}
 				try {
 					rebuilt.save(langFile);

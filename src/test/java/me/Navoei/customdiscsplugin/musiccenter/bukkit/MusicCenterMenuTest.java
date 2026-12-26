@@ -11,10 +11,12 @@ import me.Navoei.customdiscsplugin.musiccenter.DiscRecord;
 import me.Navoei.customdiscsplugin.musiccenter.RepeatMode;
 
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.Inventory;
@@ -28,11 +30,13 @@ import org.mockbukkit.mockbukkit.MockBukkit;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -45,6 +49,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class MusicCenterMenuTest {
@@ -102,33 +107,33 @@ class MusicCenterMenuTest {
         ItemStack shuffle = inventory.getItem(37);
         assertNotNull(shuffle);
         assertEquals(Material.SPECTRAL_ARROW, shuffle.getType());
-        assertEquals("Shuffle: Disabled", plainName(shuffle));
+        assertEquals("Перемешивание: Выключено", plainName(shuffle));
         assertFalse(glint(shuffle));
-        assertEquals(List.of("Toggle shuffle playback."), plainLore(shuffle));
+        assertEquals(List.of("Переключить случайный порядок."), plainLore(shuffle));
 
         ItemStack previous = inventory.getItem(39);
         assertNotNull(previous);
         assertEquals(Material.ARROW, previous.getType());
-        assertEquals("Previous", plainName(previous));
-        assertEquals(List.of("Go back in playback history."), plainLore(previous));
+        assertEquals("Назад", plainName(previous));
+        assertEquals(List.of("Вернуться назад по истории воспроизведения."), plainLore(previous));
 
         ItemStack playStop = inventory.getItem(40);
         assertNotNull(playStop);
         assertEquals(Material.LIME_DYE, playStop.getType());
-        assertEquals("Start", plainName(playStop));
-        assertEquals(List.of("Start playback from the selected disc.", addHint()), plainLore(playStop));
+        assertEquals("Пуск", plainName(playStop));
+        assertEquals(List.of("Запустить воспроизведение с выбранной пластинки.", addHint()), plainLore(playStop));
 
         ItemStack next = inventory.getItem(41);
         assertNotNull(next);
         assertEquals(Material.ARROW, next.getType());
-        assertEquals("Next", plainName(next));
-        assertEquals(List.of("Play the next disc in the queue."), plainLore(next));
+        assertEquals("Далее", plainName(next));
+        assertEquals(List.of("Включить следующую пластинку в очереди."), plainLore(next));
 
         ItemStack repeat = inventory.getItem(43);
         assertNotNull(repeat);
         assertEquals(Material.COMPARATOR, repeat.getType());
-        assertEquals("Repeat", plainName(repeat));
-        assertEquals(List.of("> Off", "Queue", "One track", "Change the repeat mode."), plainLore(repeat));
+        assertEquals("Повтор", plainName(repeat));
+        assertEquals(List.of("Выкл.", "Вся очередь", "Один трек", "Изменить режим повтора."), plainLore(repeat));
         assertFalse(glint(repeat));
     }
 
@@ -149,9 +154,9 @@ class MusicCenterMenuTest {
         ItemStack playStop = inventory.getItem(40);
         assertNotNull(playStop);
         assertEquals(Material.RED_DYE, playStop.getType());
-        assertEquals("Stop", plainName(playStop));
-        assertEquals(List.of("Track: Second", "Number: 2/3",
-                "Stop playback without switching the disc.", addHint()), plainLore(playStop));
+        assertEquals("Стоп", plainName(playStop));
+        assertEquals(List.of("Трек: Second", "Номер: 2/3",
+                "Остановить воспроизведение без смены пластинки.", addHint()), plainLore(playStop));
 
         ItemStack firstCopy = inventory.getItem(0);
         ItemStack secondCopy = inventory.getItem(1);
@@ -161,13 +166,13 @@ class MusicCenterMenuTest {
         assertTrue(glint(secondCopy));
         assertEquals("First", plainName(firstCopy));
         assertEquals("Second", plainName(secondCopy));
-        assertEquals(List.of("Original first lore", "Left-click: take, place, or swap.",
-                "Right-click: play the disc or place it.",
-                "Shift+left-click: move the disc.", "Press Q: drop the disc."), plainLore(firstCopy));
-        assertEquals(List.of("Original second lore", "Now playing",
-                "Left-click: take, place, or swap.",
-                "Right-click: play the disc or place it.",
-                "Shift+left-click: move the disc.", "Press Q: drop the disc."), plainLore(secondCopy));
+        assertEquals(List.of("Original first lore", "ЛКМ: взять, положить или обменять.",
+                "ПКМ: запустить пластинку или положить её.",
+                "Shift+ЛКМ: переместить пластинку.", "Нажми Q: выбросить пластинку."), plainLore(firstCopy));
+        assertEquals(List.of("Original second lore", "Сейчас играет",
+                "ЛКМ: взять, положить или обменять.",
+                "ПКМ: запустить пластинку или положить её.",
+                "Shift+ЛКМ: переместить пластинку.", "Нажми Q: выбросить пластинку."), plainLore(secondCopy));
         assertArrayEquals(secondBytes, second.itemData());
     }
 
@@ -184,9 +189,9 @@ class MusicCenterMenuTest {
         ItemStack playStop = menu.getInventory().getItem(40);
         assertNotNull(playStop);
         assertEquals(Material.LIME_DYE, playStop.getType());
-        assertEquals("Start", plainName(playStop));
-        assertEquals(List.of("Track: Original lore", "Number: 2/2",
-                "Start playback from the selected disc.", addHint()), plainLore(playStop));
+        assertEquals("Пуск", plainName(playStop));
+        assertEquals(List.of("Трек: Original lore", "Номер: 2/2",
+                "Запустить воспроизведение с выбранной пластинки.", addHint()), plainLore(playStop));
         assertFalse(glint(menu.getInventory().getItem(1)));
     }
 
@@ -201,19 +206,20 @@ class MusicCenterMenuTest {
 
         ItemStack shuffle = menu.getInventory().getItem(37);
         assertNotNull(shuffle);
-        assertEquals("Shuffle: Enabled", plainName(shuffle));
+        assertEquals("Перемешивание: Включено", plainName(shuffle));
         assertTrue(glint(shuffle));
         ItemStack repeat = menu.getInventory().getItem(43);
         assertNotNull(repeat);
         assertTrue(glint(repeat));
-        assertEquals(List.of("Off", "> Queue", "One track", "Change the repeat mode."), plainLore(repeat));
+        assertEquals(List.of("Выкл.", "> Вся очередь", "Один трек", "Изменить режим повтора."), plainLore(repeat));
 
         MusicCenterMenu oneMenu = render(session, status(false, first.id(), null, false, RepeatMode.ONE,
                 List.of(first.id())));
         ItemStack oneRepeat = oneMenu.getInventory().getItem(43);
         assertNotNull(oneRepeat);
         assertTrue(glint(oneRepeat));
-        assertEquals(List.of("Off", "Queue", "> One track", "Change the repeat mode."), plainLore(oneRepeat));
+        assertEquals(List.of("Выкл.", "Вся очередь", "> Один трек", "Изменить режим повтора."),
+                plainLore(oneRepeat));
     }
 
     @Test
@@ -229,13 +235,14 @@ class MusicCenterMenuTest {
         MusicCenterMenu otherMenu = prepareMenu();
         when(playback.status(centerId)).thenReturn(Optional.of(
                 status(false, null, null, false, RepeatMode.OFF, List.of(first.id()))));
-        MusicCenterMenuManager.render(otherMenu, player, session, playback, QUIET_LOGGER, java.util.Set.of(0));
+        MusicCenterMenuManager.render(otherMenu, player, session, playback, QUIET_LOGGER, Set.of(0),
+                MusicCenterGuiConfig.defaults());
         ItemStack copy = otherMenu.getInventory().getItem(0);
         assertNotNull(copy);
-        assertEquals(List.of("Original lore", "Reserved by another player.",
-                "Left-click: take, place, or swap.",
-                "Right-click: play the disc or place it.",
-                "Shift+left-click: move the disc.", "Press Q: drop the disc."), plainLore(copy));
+        assertEquals(List.of("Original lore", "Зарезервировано другим игроком.",
+                "ЛКМ: взять, положить или обменять.",
+                "ПКМ: запустить пластинку или положить её.",
+                "Shift+ЛКМ: переместить пластинку.", "Нажми Q: выбросить пластинку."), plainLore(copy));
         assertArrayEquals(originalBytes, first.itemData());
     }
 
@@ -252,22 +259,141 @@ class MusicCenterMenuTest {
         assertNotNull(copy);
         assertEquals(Material.MUSIC_DISC_CAT, copy.getType());
         assertEquals("Replacement", plainName(copy));
-        assertTrue(plainLore(copy).contains("Left-click: take, place, or swap."));
+        assertTrue(plainLore(copy).contains("ЛКМ: взять, положить или обменять."));
     }
 
     @Test
-    void render_russianLocale_usesRussianLabels() {
-        when(player.locale()).thenReturn(Locale.forLanguageTag("ru"));
+    void render_ignoresPlayerLocaleAndUsesSharedRussianDefaults() {
         CenterSession session = session(List.of());
-        MusicCenterMenu menu = render(session, status(false, null, null, false, RepeatMode.OFF, List.of()));
+        when(player.locale()).thenReturn(Locale.forLanguageTag("ru"));
+        MusicCenterMenu russianMenu = render(session, status(false, null, null, false, RepeatMode.OFF, List.of()));
+        when(player.locale()).thenReturn(Locale.ENGLISH);
+        MusicCenterMenu englishMenu = render(session, status(false, null, null, false, RepeatMode.OFF, List.of()));
 
-        assertEquals("Пуск", plainName(menu.getInventory().getItem(40)));
-        assertEquals(List.of("Запустить воспроизведение с выбранной пластинки.",
-                "Держи пластинку на курсоре, положи её в фонотеку или нажми Shift+ЛКМ по ней в инвентаре."),
-                plainLore(menu.getInventory().getItem(40)));
-        assertEquals("Перемешивание: Выключено", plainName(menu.getInventory().getItem(37)));
-        assertEquals(List.of("> Выкл.", "Вся очередь", "Один трек", "Изменить режим повтора."),
-                plainLore(menu.getInventory().getItem(43)));
+        for (MusicCenterMenu menu : List.of(russianMenu, englishMenu)) {
+            assertEquals("Пуск", plainName(menu.getInventory().getItem(40)));
+            assertEquals(List.of("Запустить воспроизведение с выбранной пластинки.", addHint()),
+                    plainLore(menu.getInventory().getItem(40)));
+            assertEquals("Перемешивание: Выключено", plainName(menu.getInventory().getItem(37)));
+            assertEquals(List.of("Выкл.", "Вся очередь", "Один трек", "Изменить режим повтора."),
+                    plainLore(menu.getInventory().getItem(43)));
+        }
+    }
+
+    @Test
+    void render_customConfig_appliesMaterialModelDataLoreAndPlaceholdersAcrossAllStates() {
+        MusicCenterGuiConfig config = customConfig();
+        DiscRecord first = disc(0, "First", "Original first lore");
+        DiscRecord second = disc(1, "Second", "Original second lore");
+        CenterSession session = session(List.of(first, second));
+
+        MusicCenterMenu stoppedMenu = render(session,
+                status(false, null, null, false, RepeatMode.OFF, List.of(first.id(), second.id())), config);
+        assertControlMatches(stoppedMenu, MusicCenterMenu.CONTROL_PREVIOUS,
+                config, MusicCenterGuiConfig.ControlState.PREVIOUS,
+                "Выключено", "Выкл.", null, 0, 0);
+        assertControlMatches(stoppedMenu, MusicCenterMenu.CONTROL_NEXT,
+                config, MusicCenterGuiConfig.ControlState.NEXT,
+                "Выключено", "Выкл.", null, 0, 0);
+        assertControlMatches(stoppedMenu, MusicCenterMenu.CONTROL_PLAY,
+                config, MusicCenterGuiConfig.ControlState.PLAY,
+                "Выключено", "Выкл.", null, 0, 0);
+        assertControlMatches(stoppedMenu, MusicCenterMenu.CONTROL_SHUFFLE,
+                config, MusicCenterGuiConfig.ControlState.SHUFFLE_OFF,
+                "Выключено", "Выкл.", null, 0, 0);
+        assertControlMatches(stoppedMenu, MusicCenterMenu.CONTROL_REPEAT,
+                config, MusicCenterGuiConfig.ControlState.REPEAT_OFF,
+                "Выключено", "Выкл.", null, 0, 0);
+
+        MusicCenterMenu playingMenu = render(session,
+                status(true, second.id(), "Second", true, RepeatMode.QUEUE,
+                        List.of(first.id(), second.id())), config);
+        assertControlMatches(playingMenu, MusicCenterMenu.CONTROL_PLAY,
+                config, MusicCenterGuiConfig.ControlState.STOP,
+                "Включено", "Вся очередь", "Second", 2, 2);
+        assertControlMatches(playingMenu, MusicCenterMenu.CONTROL_SHUFFLE,
+                config, MusicCenterGuiConfig.ControlState.SHUFFLE_ON,
+                "Включено", "Вся очередь", "Second", 2, 2);
+        assertControlMatches(playingMenu, MusicCenterMenu.CONTROL_REPEAT,
+                config, MusicCenterGuiConfig.ControlState.REPEAT_ALL,
+                "Включено", "Вся очередь", "Second", 2, 2);
+
+        MusicCenterMenu repeatOneMenu = render(session,
+                status(false, first.id(), null, false, RepeatMode.ONE, List.of(first.id(), second.id())), config);
+        assertControlMatches(repeatOneMenu, MusicCenterMenu.CONTROL_PLAY,
+                config, MusicCenterGuiConfig.ControlState.PLAY,
+                "Выключено", "Один трек", "Original first lore", 1, 2);
+        assertControlMatches(repeatOneMenu, MusicCenterMenu.CONTROL_REPEAT,
+                config, MusicCenterGuiConfig.ControlState.REPEAT_ONE,
+                "Выключено", "Один трек", "Original first lore", 1, 2);
+
+        MusicCenterMenu unknownTrackMenu = render(session,
+                status(true, UUID.randomUUID(), null, false, RepeatMode.OFF, List.of(first.id())), config);
+        assertControlMatches(unknownTrackMenu, MusicCenterMenu.CONTROL_PLAY,
+                config, MusicCenterGuiConfig.ControlState.STOP,
+                "Выключено", "Выкл.", "Unknown custom", 0, 1);
+    }
+
+    @Test
+    void render_customDiscOverridesApplyOnlyToCopiesAndKeepStoredMetadata() {
+        MusicCenterGuiConfig config = customConfig();
+        DiscRecord first = disc(0, "First", "Original first lore");
+        DiscRecord second = disc(1, "Second", "Original second lore");
+        byte[] firstBytes = first.itemData();
+        byte[] secondBytes = second.itemData();
+        CenterSession session = session(List.of(first, second));
+        MusicCenterMenu menu = render(session,
+                status(true, first.id(), "First", false, RepeatMode.OFF,
+                        List.of(first.id(), second.id())), config);
+
+        ItemStack playingCopy = menu.getInventory().getItem(0);
+        assertNotNull(playingCopy);
+        assertEquals(Material.PAPER, playingCopy.getType());
+        assertEquals("Disc Override", plainName(playingCopy));
+        ItemMeta playingMeta = playingCopy.getItemMeta();
+        assertNotNull(playingMeta);
+        assertTrue(playingMeta.hasCustomModelData());
+        assertEquals(777, playingMeta.getCustomModelData());
+        assertTrue(glint(playingCopy));
+        assertEquals(List.of("Override singleton", "Playing mark", "Custom hint"), plainLore(playingCopy));
+
+        ItemStack idleCopy = menu.getInventory().getItem(1);
+        assertNotNull(idleCopy);
+        assertEquals(Material.PAPER, idleCopy.getType());
+        assertFalse(glint(idleCopy));
+        assertEquals(List.of("Override singleton", "Custom hint"), plainLore(idleCopy));
+
+        assertArrayEquals(firstBytes, first.itemData());
+        assertArrayEquals(secondBytes, second.itemData());
+        ItemStack stored = MusicCenterItemCodec.deserialize(first.itemData());
+        assertEquals(Material.MUSIC_DISC_CAT, stored.getType());
+        ItemMeta storedMeta = stored.getItemMeta();
+        assertNotNull(storedMeta);
+        assertEquals("First", PlainTextComponentSerializer.plainText().serialize(storedMeta.displayName()));
+        assertEquals(List.of("Original first lore"), plainLore(stored));
+        assertFalse(storedMeta.hasItemModel());
+        assertFalse(storedMeta.hasCustomModelData());
+    }
+
+    @Test
+    void render_corruptDisc_usesConfiguredUnknownTitle() {
+        DiscRecord corrupt = new DiscRecord(UUID.randomUUID(), centerId, 0, new byte[]{1, 2, 3}, 1L, 1L);
+        CenterSession session = session(List.of(corrupt));
+        MusicCenterMenu menu = render(session,
+                status(false, null, null, false, RepeatMode.OFF, List.of(corrupt.id())), customConfig());
+        ItemStack fallback = menu.getInventory().getItem(0);
+        assertNotNull(fallback);
+        assertEquals(Material.BARRIER, fallback.getType());
+        assertEquals("Unknown custom", plainName(fallback));
+    }
+
+    @Test
+    void applyModel_setsItemModelAndCustomModelData() {
+        ItemMeta meta = mock(ItemMeta.class);
+        NamespacedKey key = NamespacedKey.fromString("custom:model");
+        MusicCenterMenuManager.applyModel(meta, key, 42);
+        verify(meta).setItemModel(key);
+        verify(meta).setCustomModelData(42);
     }
 
     @Test
@@ -281,9 +407,27 @@ class MusicCenterMenuTest {
         }
     }
 
+    @Test
+    void langFiles_noLongerContainMusicCenterGuiStrings() {
+        YamlConfiguration english = loadLang("en");
+        YamlConfiguration russian = loadLang("ru");
+        for (String key : List.of("music-center-title", "music-center-control-previous-name",
+                "music-center-hint-left-click", "music-center-unknown-track")) {
+            assertFalse(english.contains(key), key + " must not be in en.yml");
+            assertFalse(russian.contains(key), key + " must not be in ru.yml");
+        }
+        assertTrue(english.contains("music-center-access-denied"));
+        assertTrue(english.contains("music-center-file-unavailable"));
+    }
+
     private MusicCenterMenu render(CenterSession session, CenterPlaybackStatus status) {
+        return render(session, status, MusicCenterGuiConfig.defaults());
+    }
+
+    private MusicCenterMenu render(CenterSession session, CenterPlaybackStatus status,
+                                   MusicCenterGuiConfig config) {
         MusicCenterMenu menu = prepareMenu();
-        render(menu, session, status);
+        render(menu, session, status, config);
         return menu;
     }
 
@@ -293,8 +437,98 @@ class MusicCenterMenuTest {
     }
 
     private void render(MusicCenterMenu menu, CenterSession session, CenterPlaybackStatus status) {
+        render(menu, session, status, MusicCenterGuiConfig.defaults());
+    }
+
+    private void render(MusicCenterMenu menu, CenterSession session, CenterPlaybackStatus status,
+                        MusicCenterGuiConfig config) {
         when(playback.status(centerId)).thenReturn(Optional.of(status));
-        MusicCenterMenuManager.render(menu, player, session, playback, QUIET_LOGGER);
+        MusicCenterMenuManager.render(menu, player, session, playback, QUIET_LOGGER, Set.of(), config);
+    }
+
+    private void assertControlMatches(MusicCenterMenu menu, int slot, MusicCenterGuiConfig config,
+                                      MusicCenterGuiConfig.ControlState state, String stateLabel, String modeLabel,
+                                      String title, int position, int total) {
+        MusicCenterGuiConfig.ItemTemplate template = config.item(state);
+        ItemStack item = menu.getInventory().getItem(slot);
+        assertNotNull(item, "Missing control item for " + state.key());
+        assertEquals(template.material(), item.getType(), "Material mismatch for " + state.key());
+        String expectedName = plainLegacy(template.name()
+                .replace("%state%", stateLabel)
+                .replace("%mode%", modeLabel)
+                .replace("%mode_off%", config.labels().repeatOff())
+                .replace("%mode_all%", config.labels().repeatAll())
+                .replace("%mode_one%", config.labels().repeatOne()));
+        assertEquals(expectedName, plainName(item), "Name mismatch for " + state.key());
+        ItemMeta meta = item.getItemMeta();
+        assertNotNull(meta);
+        if (template.customModelData() == null) {
+            assertFalse(meta.hasCustomModelData(), "Unexpected custom model data for " + state.key());
+        } else {
+            assertTrue(meta.hasCustomModelData(), "Missing custom model data for " + state.key());
+            assertEquals(template.customModelData().intValue(), meta.getCustomModelData(),
+                    "Custom model data mismatch for " + state.key());
+        }
+        assertEquals(template.glint(), glint(item), "Glint mismatch for " + state.key());
+        List<String> expectedLore = new ArrayList<>();
+        for (String line : template.lore()) {
+            if ((line.contains("%title%") && title == null)
+                    || ((line.contains("%position%") || line.contains("%total%"))
+                    && (position <= 0 || total <= 0))) {
+                continue;
+            }
+            String resolved = line
+                    .replace("%state%", stateLabel)
+                    .replace("%mode%", modeLabel)
+                    .replace("%mode_off%", config.labels().repeatOff())
+                    .replace("%mode_all%", config.labels().repeatAll())
+                    .replace("%mode_one%", config.labels().repeatOne());
+            if (title != null) {
+                resolved = resolved.replace("%title%", title);
+            }
+            if (position > 0 && total > 0) {
+                resolved = resolved.replace("%position%", Integer.toString(position))
+                        .replace("%total%", Integer.toString(total));
+            }
+            expectedLore.add(plainLegacy(resolved));
+        }
+        assertEquals(expectedLore, plainLore(item), "Lore mismatch for " + state.key());
+    }
+
+    private static MusicCenterGuiConfig customConfig() {
+        MusicCenterGuiConfig defaults = MusicCenterGuiConfig.defaults();
+        EnumMap<MusicCenterGuiConfig.ControlState, MusicCenterGuiConfig.ItemTemplate> items =
+                new EnumMap<>(MusicCenterGuiConfig.ControlState.class);
+        for (MusicCenterGuiConfig.ControlState state : MusicCenterGuiConfig.ControlState.values()) {
+            boolean active = state == MusicCenterGuiConfig.ControlState.SHUFFLE_ON
+                    || state == MusicCenterGuiConfig.ControlState.REPEAT_ALL
+                    || state == MusicCenterGuiConfig.ControlState.REPEAT_ONE;
+            items.put(state, new MusicCenterGuiConfig.ItemTemplate(
+                    Material.PAPER,
+                    "&b" + state.key() + " %state% %mode%",
+                    NamespacedKey.fromString("custom:model_" + state.key()),
+                    100 + state.ordinal(),
+                    List.of(
+                            "&7key=" + state.key(),
+                            "&7state=%state%",
+                            "&7mode=%mode%",
+                            "&7modes=%mode_off%/%mode_all%/%mode_one%",
+                            "&7track=%title%",
+                            "&7num=%position%/%total%"),
+                    active));
+        }
+        MusicCenterGuiConfig.DiscTemplate disc = new MusicCenterGuiConfig.DiscTemplate(
+                Material.PAPER,
+                "&dDisc Override",
+                NamespacedKey.fromString("custom:disc_model"),
+                777,
+                List.of("&7Override singleton"),
+                "&ePlaying mark",
+                "&cReserved mark",
+                List.of("&7Custom hint"),
+                true,
+                "&cUnknown custom");
+        return new MusicCenterGuiConfig("&dCustom Title", defaults.labels(), items, disc);
     }
 
     private CenterSession session(List<DiscRecord> discs) {
@@ -320,7 +554,12 @@ class MusicCenterMenuTest {
     }
 
     private static String addHint() {
-        return "Keep a disc on your cursor, place it in the library, or shift-click a disc in your inventory.";
+        return "Держи пластинку на курсоре, положи её в фонотеку или нажми Shift+ЛКМ по ней в инвентаре.";
+    }
+
+    private static String plainLegacy(String legacyText) {
+        return PlainTextComponentSerializer.plainText().serialize(
+                LegacyComponentSerializer.legacyAmpersand().deserialize(legacyText));
     }
 
     private static String plainName(ItemStack item) {
