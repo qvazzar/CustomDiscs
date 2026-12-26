@@ -23,7 +23,11 @@
 #   material            Bukkit item material name (required)
 #   name                item display name
 #   item_model          optional namespaced key (e.g. minecraft:paper); empty disables it
-#   custom_model_data   optional integer; empty disables it
+#   custom_model_data   optional integer or string; empty disables it. The YAML type is
+#                       preserved without conversion: an unquoted integer is stored in
+#                       floats[0] (e.g. custom_model_data: 1000), while a quoted or
+#                       arbitrary string is stored in strings[0] (e.g. custom_model_data: '1008')
+#                       and is not parsed as a namespaced key
 #   lore                list of lore lines; may be an empty list []
 #   glint               optional enchantment glint override (true/false)
 #
@@ -134,6 +138,9 @@ items:
 # Disc rendering in menu copies only.
 disc:
   # Optional display overrides. Empty means keep the stored disc value.
+  # custom_model_data uses the same YAML typing as items:
+  #   custom_model_data: 777      -> floats[0] on the menu copy
+  #   custom_model_data: '1008'   -> strings[0] on the menu copy
   material: ''
   name: ''
   item_model: ''

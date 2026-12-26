@@ -22,10 +22,12 @@ import org.bukkit.entity.Player;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.inventory.meta.components.CustomModelDataComponent;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockbukkit.mockbukkit.MockBukkit;
+import org.mockbukkit.mockbukkit.inventory.meta.ItemMetaMock;
 
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
@@ -49,7 +51,6 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class MusicCenterMenuTest {
@@ -373,6 +374,90 @@ class MusicCenterMenuTest {
         assertEquals(List.of("Original first lore"), plainLore(stored));
         assertFalse(storedMeta.hasItemModel());
         assertFalse(storedMeta.hasCustomModelData());
+        assertFalse(storedMeta.hasCustomModelDataComponent());
+    }
+
+    @Test
+    void render_stringCustomModelData_appliesToEveryStateAndDiscCopyWithoutChangingOriginals() {
+        MusicCenterGuiConfig numeric = customConfig();
+        EnumMap<MusicCenterGuiConfig.ControlState, MusicCenterGuiConfig.ItemTemplate> items =
+                new EnumMap<>(MusicCenterGuiConfig.ControlState.class);
+        for (MusicCenterGuiConfig.ControlState state : MusicCenterGuiConfig.ControlState.values()) {
+            MusicCenterGuiConfig.ItemTemplate template = numeric.item(state);
+            String configured = state == MusicCenterGuiConfig.ControlState.REPEAT_ONE
+                    ? "1008"
+                    : "model_" + state.key();
+            items.put(state, new MusicCenterGuiConfig.ItemTemplate(
+                    template.material(), template.name(), template.itemModel(),
+                    MusicCenterGuiConfig.CustomModelDataValue.text(configured),
+                    template.lore(), template.glint()));
+        }
+        MusicCenterGuiConfig.DiscTemplate numericDisc = numeric.disc();
+        MusicCenterGuiConfig.DiscTemplate discTemplate = new MusicCenterGuiConfig.DiscTemplate(
+                numericDisc.material(), numericDisc.name(), numericDisc.itemModel(),
+                MusicCenterGuiConfig.CustomModelDataValue.text("model:disc_copy"),
+                numericDisc.lore(), numericDisc.currentMark(), numericDisc.reservedMark(),
+                numericDisc.hints(), numericDisc.currentGlint(), numericDisc.unknownTitle());
+        MusicCenterGuiConfig config = new MusicCenterGuiConfig(numeric.title(), numeric.labels(), items,
+                discTemplate);
+
+        for (MusicCenterGuiConfig.ControlState state : MusicCenterGuiConfig.ControlState.values()) {
+            ItemMetaMock meta = new ItemMetaMock();
+            MusicCenterMenuManager.applyControlMeta(meta, config.item(state), Map.of(), Set.of());
+            assertEquals(config.item(state).itemModel(), meta.getItemModel(), "Item model for " + state.key());
+            CustomModelDataComponent component = meta.getCustomModelDataComponent();
+            String expected = state == MusicCenterGuiConfig.ControlState.REPEAT_ONE
+                    ? "1008"
+                    : "model_" + state.key();
+            assertEquals(List.of(expected), component.getStrings(), "Strings for " + state.key());
+            assertTrue(component.getFloats().isEmpty(), "Unexpected floats for " + state.key());
+        }
+
+        ItemMetaMock discMeta = new ItemMetaMock();
+        CustomModelDataComponent originalComponent = discMeta.getCustomModelDataComponent();
+        originalComponent.setFloats(List.of(5.0f, 6.0f));
+        originalComponent.setFlags(List.of(true));
+        originalComponent.setStrings(List.of("old-first", "old-second"));
+        discMeta.setCustomModelDataComponent(originalComponent);
+        assertTrue(MusicCenterMenuManager.applyDiscMeta(discMeta, discTemplate));
+        assertEquals(NamespacedKey.fromString("custom:disc_model"), discMeta.getItemModel());
+        CustomModelDataComponent copyComponent = discMeta.getCustomModelDataComponent();
+        assertEquals(List.of("model:disc_copy", "old-second"), copyComponent.getStrings());
+        assertEquals(List.of(5.0f, 6.0f), copyComponent.getFloats());
+        assertEquals(List.of(true), copyComponent.getFlags());
+
+        DiscRecord disc = disc(0, "Component disc", "Original component lore");
+        byte[] storedBytes = disc.itemData();
+        CenterSession session = session(List.of(disc));
+        render(session,
+                status(false, null, null, false, RepeatMode.OFF, List.of(disc.id())), config);
+        assertArrayEquals(storedBytes, disc.itemData());
+        ItemStack reloaded = MusicCenterItemCodec.deserialize(disc.itemData());
+        ItemMeta reloadedMeta = reloaded.getItemMeta();
+        assertNotNull(reloadedMeta);
+        assertEquals("Component disc", PlainTextComponentSerializer.plainText()
+                .serialize(reloadedMeta.displayName()));
+        assertEquals(List.of("Original component lore"), plainLore(reloaded));
+        assertFalse(reloadedMeta.hasItemModel());
+        assertFalse(reloadedMeta.hasCustomModelData());
+    }
+
+    @Test
+    void applyDiscMeta_numericCustomModelDataReplacesFirstFloatAndKeepsOtherComponentFields() {
+        MusicCenterGuiConfig numeric = customConfig();
+        ItemMetaMock meta = new ItemMetaMock();
+        CustomModelDataComponent component = meta.getCustomModelDataComponent();
+        component.setFloats(List.of(5.0f, 6.0f));
+        component.setFlags(List.of(true));
+        component.setStrings(List.of("keep-first", "keep-second"));
+        meta.setCustomModelDataComponent(component);
+
+        assertTrue(MusicCenterMenuManager.applyDiscMeta(meta, numeric.disc()));
+        assertEquals(NamespacedKey.fromString("custom:disc_model"), meta.getItemModel());
+        CustomModelDataComponent result = meta.getCustomModelDataComponent();
+        assertEquals(List.of(777.0f, 6.0f), result.getFloats());
+        assertEquals(List.of("keep-first", "keep-second"), result.getStrings());
+        assertEquals(List.of(true), result.getFlags());
     }
 
     @Test
@@ -388,12 +473,44 @@ class MusicCenterMenuTest {
     }
 
     @Test
-    void applyModel_setsItemModelAndCustomModelData() {
-        ItemMeta meta = mock(ItemMeta.class);
+    void applyModel_numericCustomModelData_setsFirstFloatAndKeepsOtherComponentFields() {
+        ItemMetaMock meta = componentMeta(List.of(5.0f, 6.0f), List.of(true), List.of("keep"));
         NamespacedKey key = NamespacedKey.fromString("custom:model");
-        MusicCenterMenuManager.applyModel(meta, key, 42);
-        verify(meta).setItemModel(key);
-        verify(meta).setCustomModelData(42);
+
+        MusicCenterMenuManager.applyModel(meta, key, MusicCenterGuiConfig.CustomModelDataValue.number(42));
+
+        assertEquals(key, meta.getItemModel());
+        CustomModelDataComponent component = meta.getCustomModelDataComponent();
+        assertEquals(List.of(42.0f, 6.0f), component.getFloats());
+        assertEquals(List.of(true), component.getFlags());
+        assertEquals(List.of("keep"), component.getStrings());
+    }
+
+    @Test
+    void applyModel_stringCustomModelData_setsFirstStringAndKeepsOtherComponentFields() {
+        ItemMetaMock meta = componentMeta(List.of(5.0f), List.of(false), List.of("first", "second"));
+        NamespacedKey key = NamespacedKey.fromString("custom:model");
+
+        MusicCenterMenuManager.applyModel(meta, key, MusicCenterGuiConfig.CustomModelDataValue.text("1008"));
+
+        assertEquals(key, meta.getItemModel());
+        CustomModelDataComponent component = meta.getCustomModelDataComponent();
+        assertEquals(List.of("1008", "second"), component.getStrings());
+        assertEquals(List.of(5.0f), component.getFloats());
+        assertEquals(List.of(false), component.getFlags());
+    }
+
+    @Test
+    void applyModel_numericCustomModelDataWithoutComponent_usesFloatCustomModelData() {
+        ItemMetaMock meta = new ItemMetaMock();
+        NamespacedKey key = NamespacedKey.fromString("custom:model");
+
+        MusicCenterMenuManager.applyModel(meta, key, MusicCenterGuiConfig.CustomModelDataValue.number(42));
+
+        assertEquals(key, meta.getItemModel());
+        assertTrue(meta.hasCustomModelData());
+        assertEquals(42, meta.getCustomModelData());
+        assertFalse(meta.hasCustomModelDataComponent());
     }
 
     @Test
@@ -462,12 +579,17 @@ class MusicCenterMenuTest {
         assertEquals(expectedName, plainName(item), "Name mismatch for " + state.key());
         ItemMeta meta = item.getItemMeta();
         assertNotNull(meta);
-        if (template.customModelData() == null) {
+        MusicCenterGuiConfig.CustomModelDataValue customModelData = template.customModelData();
+        if (customModelData == null) {
             assertFalse(meta.hasCustomModelData(), "Unexpected custom model data for " + state.key());
-        } else {
+        } else if (customModelData.number() != null) {
             assertTrue(meta.hasCustomModelData(), "Missing custom model data for " + state.key());
-            assertEquals(template.customModelData().intValue(), meta.getCustomModelData(),
+            assertEquals(customModelData.number().intValue(), meta.getCustomModelData(),
                     "Custom model data mismatch for " + state.key());
+        } else {
+            assertTrue(meta.hasCustomModelDataComponent(), "Missing custom model data component for " + state.key());
+            assertEquals(customModelData.text(), meta.getCustomModelDataComponent().getStrings().getFirst(),
+                    "Custom model data string mismatch for " + state.key());
         }
         assertEquals(template.glint(), glint(item), "Glint mismatch for " + state.key());
         List<String> expectedLore = new ArrayList<>();
@@ -507,7 +629,7 @@ class MusicCenterMenuTest {
                     Material.PAPER,
                     "&b" + state.key() + " %state% %mode%",
                     NamespacedKey.fromString("custom:model_" + state.key()),
-                    100 + state.ordinal(),
+                    MusicCenterGuiConfig.CustomModelDataValue.number(100 + state.ordinal()),
                     List.of(
                             "&7key=" + state.key(),
                             "&7state=%state%",
@@ -521,7 +643,7 @@ class MusicCenterMenuTest {
                 Material.PAPER,
                 "&dDisc Override",
                 NamespacedKey.fromString("custom:disc_model"),
-                777,
+                MusicCenterGuiConfig.CustomModelDataValue.number(777),
                 List.of("&7Override singleton"),
                 "&ePlaying mark",
                 "&cReserved mark",
@@ -551,6 +673,16 @@ class MusicCenterMenuTest {
         stack.setItemMeta(meta);
         byte[] bytes = MusicCenterItemCodec.serialize(stack);
         return new DiscRecord(UUID.randomUUID(), centerId, slot, bytes, 1L, 1L);
+    }
+
+    private static ItemMetaMock componentMeta(List<Float> floats, List<Boolean> flags, List<String> strings) {
+        ItemMetaMock meta = new ItemMetaMock();
+        CustomModelDataComponent component = meta.getCustomModelDataComponent();
+        component.setFloats(floats);
+        component.setFlags(flags);
+        component.setStrings(strings);
+        meta.setCustomModelDataComponent(component);
+        return meta;
     }
 
     private static String addHint() {

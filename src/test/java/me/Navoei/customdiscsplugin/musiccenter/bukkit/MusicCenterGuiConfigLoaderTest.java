@@ -81,7 +81,8 @@ class MusicCenterGuiConfigLoaderTest {
             assertEquals(Material.PAPER, item.material(), key);
             assertEquals("&bName " + key, item.name(), key);
             assertEquals(NamespacedKey.fromString("custom:" + key + "_model"), item.itemModel(), key);
-            assertEquals(500 + state.ordinal(), item.customModelData(), key);
+            assertEquals(MusicCenterGuiConfig.CustomModelDataValue.number(500 + state.ordinal()),
+                    item.customModelData(), key);
             assertEquals(List.of("&7Lore " + key + " 1", "&7Lore " + key + " 2"), item.lore(), key);
             assertEquals(state.ordinal() % 2 == 0, item.glint(), key);
             assertNotNull(item.itemModel(), key);
@@ -90,7 +91,7 @@ class MusicCenterGuiConfigLoaderTest {
         assertEquals(Material.PAPER, disc.material());
         assertEquals("&dDisc Override", disc.name());
         assertEquals(NamespacedKey.fromString("custom:disc_model"), disc.itemModel());
-        assertEquals(777, disc.customModelData());
+        assertEquals(MusicCenterGuiConfig.CustomModelDataValue.number(777), disc.customModelData());
         assertEquals(List.of("Disc lore 1", "Disc lore 2"), disc.lore());
         assertEquals("CM", disc.currentMark());
         assertEquals("RM", disc.reservedMark());
@@ -144,6 +145,92 @@ class MusicCenterGuiConfigLoaderTest {
         assertTrue(loggerWarnings(logger).isEmpty());
     }
 
+
+    @Test
+    void load_stringCustomModelData_keepsYamlTypeWithoutConvertingNumbersOrKeys() throws IOException {
+        Path file = tempDir.resolve("music-center-gui.yml");
+        Files.writeString(file, """
+                items:
+                  previous:
+                    custom_model_data: 1000
+                  next:
+                    custom_model_data: '1008'
+                  play:
+                    custom_model_data: 'model:custom'
+                  stop:
+                    custom_model_data: '1'
+                disc:
+                  custom_model_data: '1008'
+                """, StandardCharsets.UTF_8);
+        Logger logger = quietLogger();
+
+        MusicCenterGuiConfig config = loader(file, logger).load();
+
+        assertEquals(MusicCenterGuiConfig.CustomModelDataValue.number(1000),
+                config.item(MusicCenterGuiConfig.ControlState.PREVIOUS).customModelData());
+        assertEquals(MusicCenterGuiConfig.CustomModelDataValue.text("1008"),
+                config.item(MusicCenterGuiConfig.ControlState.NEXT).customModelData());
+        assertEquals(MusicCenterGuiConfig.CustomModelDataValue.text("model:custom"),
+                config.item(MusicCenterGuiConfig.ControlState.PLAY).customModelData());
+        assertEquals(MusicCenterGuiConfig.CustomModelDataValue.text("1"),
+                config.item(MusicCenterGuiConfig.ControlState.STOP).customModelData());
+        assertEquals(MusicCenterGuiConfig.CustomModelDataValue.text("1008"),
+                config.disc().customModelData());
+        assertTrue(loggerWarnings(logger).isEmpty());
+    }
+
+    @Test
+    void load_invalidCustomModelDataTypes_rejectsAllAndKeepsLastWorkingVersion() throws IOException {
+        Path file = tempDir.resolve("music-center-gui.yml");
+        Files.writeString(file, customYaml("Good"), StandardCharsets.UTF_8);
+        Logger logger = recordingLogger();
+        MusicCenterGuiConfigLoader loader = loader(file, logger);
+        MusicCenterGuiConfig good = loader.load();
+
+        String invalid = customYaml("BrokenTypes")
+                .replace("custom_model_data: 500", "custom_model_data: true")
+                .replace("custom_model_data: 501", "custom_model_data: 1.5")
+                .replace("custom_model_data: 502", "custom_model_data: {a: b}")
+                .replace("custom_model_data: 503", "custom_model_data: [1]")
+                .replace("custom_model_data: 777", "custom_model_data: false");
+        Files.writeString(file, invalid, StandardCharsets.UTF_8);
+
+        assertEquals(good, loader.load());
+        List<String> warnings = loggerWarnings(logger);
+        assertTrue(warnings.stream().anyMatch(line -> line.contains("items.previous.custom_model_data")));
+        assertTrue(warnings.stream().anyMatch(line -> line.contains("items.next.custom_model_data")));
+        assertTrue(warnings.stream().anyMatch(line -> line.contains("items.play.custom_model_data")));
+        assertTrue(warnings.stream().anyMatch(line -> line.contains("items.stop.custom_model_data")));
+        assertTrue(warnings.stream().anyMatch(line -> line.contains("disc.custom_model_data")));
+        assertTrue(warnings.stream().allMatch(line -> !line.contains("NullPointerException")));
+    }
+
+    @Test
+    void load_reloadSwitchingCustomModelDataType_returnsCurrentValues() throws IOException {
+        Path file = tempDir.resolve("music-center-gui.yml");
+        MusicCenterGuiConfigLoader loader = loader(file, quietLogger());
+
+        Files.writeString(file,
+                customYaml("String").replace("custom_model_data: 500", "custom_model_data: '1008'"),
+                StandardCharsets.UTF_8);
+        MusicCenterGuiConfig stringConfig = loader.load();
+        assertEquals(MusicCenterGuiConfig.CustomModelDataValue.text("1008"),
+                stringConfig.item(MusicCenterGuiConfig.ControlState.PREVIOUS).customModelData());
+
+        Files.writeString(file,
+                customYaml("Number").replace("custom_model_data: 500", "custom_model_data: 1008"),
+                StandardCharsets.UTF_8);
+        MusicCenterGuiConfig numberConfig = loader.load();
+        assertEquals(MusicCenterGuiConfig.CustomModelDataValue.number(1008),
+                numberConfig.item(MusicCenterGuiConfig.ControlState.PREVIOUS).customModelData());
+
+        Files.writeString(file,
+                customYaml("Empty").replace("custom_model_data: 500", "custom_model_data:"),
+                StandardCharsets.UTF_8);
+        MusicCenterGuiConfig emptyConfig = loader.load();
+        assertNull(emptyConfig.item(MusicCenterGuiConfig.ControlState.PREVIOUS).customModelData());
+    }
+
     @Test
     void load_reloadAfterEditingFile_returnsNewValues() throws IOException {
         Path file = tempDir.resolve("music-center-gui.yml");
@@ -192,7 +279,7 @@ class MusicCenterGuiConfigLoaderTest {
                 .replace("material: PAPER\n    name: '&bName play'",
                         "material: NOT_A_REAL_MATERIAL\n    name: '&bName play'")
                 .replace("item_model: 'custom:next_model'", "item_model: 'Not A Key!'")
-                .replace("custom_model_data: 503", "custom_model_data: 'abc'");
+                .replace("custom_model_data: 503", "custom_model_data: [1, 2]");
         Files.writeString(file, invalid, StandardCharsets.UTF_8);
         MusicCenterGuiConfig fallback = loader.load();
 

@@ -134,8 +134,29 @@ public record MusicCenterGuiConfig(String title, Labels labels, Map<ControlState
         }
     }
 
+    /**
+     * Custom model data override configured in YAML. Unquoted integers keep float component data, while quoted or
+     * arbitrary strings are stored in the component string list.
+     */
+    public record CustomModelDataValue(@Nullable Integer number, @Nullable String text) {
+        public CustomModelDataValue {
+            if ((number == null) == (text == null)) {
+                throw new IllegalArgumentException("Exactly one custom model data value is required");
+            }
+        }
+
+        public static CustomModelDataValue number(int value) {
+            return new CustomModelDataValue(value, null);
+        }
+
+        public static CustomModelDataValue text(String value) {
+            Objects.requireNonNull(value, "value");
+            return new CustomModelDataValue(null, value);
+        }
+    }
+
     public record ItemTemplate(Material material, String name, @Nullable NamespacedKey itemModel,
-                               @Nullable Integer customModelData, List<String> lore, boolean glint) {
+                               @Nullable CustomModelDataValue customModelData, List<String> lore, boolean glint) {
         public ItemTemplate {
             Objects.requireNonNull(material, "material");
             Objects.requireNonNull(name, "name");
@@ -145,7 +166,7 @@ public record MusicCenterGuiConfig(String title, Labels labels, Map<ControlState
     }
 
     public record DiscTemplate(@Nullable Material material, @Nullable String name, @Nullable NamespacedKey itemModel,
-                               @Nullable Integer customModelData, List<String> lore, String currentMark,
+                               @Nullable CustomModelDataValue customModelData, List<String> lore, String currentMark,
                                String reservedMark, List<String> hints, boolean currentGlint, String unknownTitle) {
         public DiscTemplate {
             Objects.requireNonNull(lore, "lore");

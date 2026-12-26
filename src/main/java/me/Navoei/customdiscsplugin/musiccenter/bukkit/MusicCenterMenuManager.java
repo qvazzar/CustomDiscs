@@ -37,6 +37,7 @@ import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryView;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.inventory.meta.components.CustomModelDataComponent;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -2055,6 +2056,13 @@ public final class MusicCenterMenuManager {
         if (meta == null) {
             return item;
         }
+        applyControlMeta(meta, template, placeholders, missingPlaceholders);
+        item.setItemMeta(meta);
+        return item;
+    }
+
+    static void applyControlMeta(ItemMeta meta, MusicCenterGuiConfig.ItemTemplate template,
+                                 Map<String, String> placeholders, Set<String> missingPlaceholders) {
         String name = resolveText(template.name(), placeholders, missingPlaceholders, false);
         if (!name.isEmpty()) {
             meta.displayName(component(name));
@@ -2071,17 +2079,46 @@ public final class MusicCenterMenuManager {
         if (template.glint()) {
             meta.setEnchantmentGlintOverride(true);
         }
-        item.setItemMeta(meta);
-        return item;
     }
 
-    static void applyModel(ItemMeta meta, NamespacedKey itemModel, Integer customModelData) {
+    static void applyModel(ItemMeta meta, NamespacedKey itemModel,
+                           MusicCenterGuiConfig.CustomModelDataValue customModelData) {
         if (itemModel != null) {
             meta.setItemModel(itemModel);
         }
         if (customModelData != null) {
-            meta.setCustomModelData(customModelData);
+            applyCustomModelData(meta, customModelData);
         }
+    }
+
+    private static void applyCustomModelData(ItemMeta meta, MusicCenterGuiConfig.CustomModelDataValue value) {
+        CustomModelDataComponent component = meta.getCustomModelDataComponent();
+        boolean hasComponentData = !component.getFloats().isEmpty()
+                || !component.getFlags().isEmpty()
+                || !component.getStrings().isEmpty()
+                || !component.getColors().isEmpty();
+        if (value.number() != null) {
+            if (!hasComponentData) {
+                meta.setCustomModelData(value.number());
+                return;
+            }
+            List<Float> floats = new ArrayList<>(component.getFloats());
+            if (floats.isEmpty()) {
+                floats.add(value.number().floatValue());
+            } else {
+                floats.set(0, value.number().floatValue());
+            }
+            component.setFloats(floats);
+        } else {
+            List<String> strings = new ArrayList<>(component.getStrings());
+            if (strings.isEmpty()) {
+                strings.add(value.text());
+            } else {
+                strings.set(0, value.text());
+            }
+            component.setStrings(strings);
+        }
+        meta.setCustomModelDataComponent(component);
     }
 
     private static String resolveText(String template, Map<String, String> placeholders, Set<String> missing,
@@ -2163,6 +2200,13 @@ public final class MusicCenterMenuManager {
         if (meta == null) {
             return copy;
         }
+        if (applyDiscMeta(meta, disc)) {
+            copy.setItemMeta(meta);
+        }
+        return copy;
+    }
+
+    static boolean applyDiscMeta(ItemMeta meta, MusicCenterGuiConfig.DiscTemplate disc) {
         boolean changed = false;
         if (disc.name() != null) {
             meta.displayName(component(disc.name()));
@@ -2173,7 +2217,7 @@ public final class MusicCenterMenuManager {
             changed = true;
         }
         if (disc.customModelData() != null) {
-            meta.setCustomModelData(disc.customModelData());
+            applyCustomModelData(meta, disc.customModelData());
             changed = true;
         }
         if (!disc.lore().isEmpty()) {
@@ -2184,10 +2228,7 @@ public final class MusicCenterMenuManager {
             meta.lore(overrideLore);
             changed = true;
         }
-        if (changed) {
-            copy.setItemMeta(meta);
-        }
-        return copy;
+        return changed;
     }
 
     private static void applyDiscHints(ItemStack copy, boolean currentPlaying, boolean reserved,

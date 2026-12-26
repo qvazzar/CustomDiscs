@@ -308,8 +308,10 @@ public final class MusicCenterGuiConfigLoader {
     }
 
     @Nullable
-    private Integer readCustomModelData(ConfigurationSection section, String path, @Nullable Integer defaultValue,
-                                        String fullPath, List<String> errors) {
+    private MusicCenterGuiConfig.CustomModelDataValue readCustomModelData(
+            ConfigurationSection section, String path,
+            @Nullable MusicCenterGuiConfig.CustomModelDataValue defaultValue,
+            String fullPath, List<String> errors) {
         if (!section.contains(path)) {
             return defaultValue;
         }
@@ -318,30 +320,24 @@ public final class MusicCenterGuiConfigLoader {
             return null;
         }
         if (raw instanceof Integer value) {
-            return value;
+            return MusicCenterGuiConfig.CustomModelDataValue.number(value);
         }
         if (raw instanceof Number value) {
             double number = value.doubleValue();
             if (!Double.isFinite(number) || number != Math.rint(number)
                     || number < Integer.MIN_VALUE || number > Integer.MAX_VALUE) {
-                errors.add(fullPath + " must be an integer");
+                errors.add(fullPath + " must be an integer or a string");
                 return defaultValue;
             }
-            return (int) number;
+            return MusicCenterGuiConfig.CustomModelDataValue.number((int) number);
         }
         if (raw instanceof String value) {
-            String trimmed = value.trim();
-            if (trimmed.isEmpty()) {
+            if (value.trim().isEmpty()) {
                 return null;
             }
-            try {
-                return Integer.parseInt(trimmed);
-            } catch (NumberFormatException e) {
-                errors.add(fullPath + " must be an integer");
-                return defaultValue;
-            }
+            return MusicCenterGuiConfig.CustomModelDataValue.text(value);
         }
-        errors.add(fullPath + " must be an integer");
+        errors.add(fullPath + " must be an integer or a string");
         return defaultValue;
     }
 
