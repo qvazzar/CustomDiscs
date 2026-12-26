@@ -17,33 +17,19 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Virtual 54-slot music center menu. All clicks are handled by {@link MusicCenterMenuManager}; the item on the
+ * Virtual 45-slot music center menu. All clicks are handled by {@link MusicCenterMenuManager}; the item on the
  * player's real cursor stays empty and service items never leave the top inventory.
  */
 public final class MusicCenterMenu implements InventoryHolder {
 
-    static final int MENU_SIZE = 54;
+    static final int MENU_SIZE = 45;
     static final int LIBRARY_START = 0;
     static final int LIBRARY_END = 36;
-    static final int INFO_START = 36;
-    static final int INFO_TRACK = 36;
-    static final int INFO_STATE = 37;
-    static final int INFO_QUEUE = 38;
-    static final int INFO_SHUFFLE = 39;
-    static final int INFO_REPEAT = 40;
-    static final int HINT_MOVE = 41;
-    static final int HINT_SHIFT = 42;
-    static final int HINT_PLAY = 43;
-    static final int INFO_CENTER = 44;
-    static final int CONTROL_START = 45;
-    static final int CONTROL_PREVIOUS = 45;
-    static final int CONTROL_NEXT = 46;
-    static final int CONTROL_PLAY = 47;
-    static final int CONTROL_STOP = 48;
-    static final int CONTROL_SHUFFLE = 49;
-    static final int CONTROL_REPEAT = 50;
-    static final int CONTROL_FILLER_START = 51;
-    static final int CONTROL_FILLER_END = 54;
+    static final int CONTROL_SHUFFLE = 37;
+    static final int CONTROL_PREVIOUS = 39;
+    static final int CONTROL_PLAY = 40;
+    static final int CONTROL_NEXT = 41;
+    static final int CONTROL_REPEAT = 43;
 
     sealed interface Selection permits LibrarySelection, PlayerSelection {
     }
@@ -151,6 +137,11 @@ public final class MusicCenterMenu implements InventoryHolder {
 
     boolean isBusy() {
         return busy.get();
+    }
+
+    static boolean isControlSlot(int slot) {
+        return slot == CONTROL_SHUFFLE || slot == CONTROL_PREVIOUS || slot == CONTROL_PLAY
+                || slot == CONTROL_NEXT || slot == CONTROL_REPEAT;
     }
 
     static boolean samePlayerSelection(PlayerSelection selection, byte[] itemData) {

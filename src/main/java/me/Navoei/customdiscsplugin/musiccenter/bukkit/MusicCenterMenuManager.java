@@ -216,7 +216,7 @@ public final class MusicCenterMenuManager {
             int slot = event.getSlot();
             if (slot >= MusicCenterMenu.LIBRARY_START && slot < MusicCenterMenu.LIBRARY_END) {
                 handleLibraryClick(player, menu, slot, click);
-            } else if (slot >= MusicCenterMenu.CONTROL_START && slot < MusicCenterMenu.MENU_SIZE) {
+            } else if (MusicCenterMenu.isControlSlot(slot)) {
                 if (click == ClickType.LEFT || click == ClickType.RIGHT) {
                     handleControlClick(player, menu, slot);
                 }
@@ -504,8 +504,13 @@ public final class MusicCenterMenuManager {
         switch (slot) {
             case MusicCenterMenu.CONTROL_PREVIOUS -> playback.goToPrevious(menu.centerId());
             case MusicCenterMenu.CONTROL_NEXT -> playback.skipToNext(menu.centerId());
-            case MusicCenterMenu.CONTROL_PLAY -> playback.startPlayback(menu.centerId());
-            case MusicCenterMenu.CONTROL_STOP -> playback.stopPlayback(menu.centerId());
+            case MusicCenterMenu.CONTROL_PLAY -> {
+                if (status.playing()) {
+                    playback.stopPlayback(menu.centerId());
+                } else {
+                    playback.startPlayback(menu.centerId());
+                }
+            }
             case MusicCenterMenu.CONTROL_SHUFFLE -> playback.setShuffle(menu.centerId(), !status.shuffle());
             case MusicCenterMenu.CONTROL_REPEAT -> playback.setRepeatMode(menu.centerId(), nextRepeat(status.repeatMode()));
             default -> {
@@ -605,7 +610,12 @@ public final class MusicCenterMenuManager {
         return true;
     }
 
-    private void render(MusicCenterMenu menu, Player player, CenterSession session) {
+    void render(MusicCenterMenu menu, Player player, CenterSession session) {
+        render(menu, player, session, playback, logger);
+    }
+
+    static void render(MusicCenterMenu menu, Player player, CenterSession session,
+                       MusicCenterPlaybackManager playback, Logger logger) {
         if (menu.isClosed()) {
             return;
         }
@@ -632,57 +642,24 @@ public final class MusicCenterMenuManager {
         int position = currentIndex < 0 ? 0 : currentIndex + 1;
         int total = status.order().size();
         for (DiscRecord disc : discs) {
-            ItemStack display = renderDisc(player, disc, currentId, menu.selection());
+            ItemStack display = renderDisc(player, disc, status.playing(), currentId, menu.selection(), logger);
             if (disc.slot() >= MusicCenterMenu.LIBRARY_START && disc.slot() < MusicCenterMenu.LIBRARY_END) {
                 inventory.setItem(disc.slot(), display);
             }
         }
-        inventory.setItem(MusicCenterMenu.INFO_TRACK,
-                infoTrackItem(player, status, currentId, discsById, position, total));
-        inventory.setItem(MusicCenterMenu.INFO_STATE, infoStateItem(player, status));
-        inventory.setItem(MusicCenterMenu.INFO_QUEUE, infoQueueItem(player, position, total));
-        inventory.setItem(MusicCenterMenu.INFO_SHUFFLE, infoShuffleItem(player, status));
-        inventory.setItem(MusicCenterMenu.INFO_REPEAT, infoRepeatItem(player, status));
-        inventory.setItem(MusicCenterMenu.HINT_MOVE, hintMoveItem(player, menu.selection(), discsById));
-        inventory.setItem(MusicCenterMenu.HINT_SHIFT,
-                serviceItem(Material.OAK_SIGN, apply(player, Lang.MUSIC_CENTER_HINT_SHIFT_NAME),
-                        List.of(text(player, Lang.MUSIC_CENTER_HINT_SHIFT_LORE))));
-        inventory.setItem(MusicCenterMenu.HINT_PLAY,
-                serviceItem(Material.JUKEBOX, apply(player, Lang.MUSIC_CENTER_HINT_PLAY_NAME),
-                        List.of(text(player, Lang.MUSIC_CENTER_HINT_PLAY_LORE))));
-        inventory.setItem(MusicCenterMenu.INFO_CENTER, infoCenterItem(player, menu.position()));
+        inventory.setItem(MusicCenterMenu.CONTROL_SHUFFLE, shuffleItem(player, status));
         inventory.setItem(MusicCenterMenu.CONTROL_PREVIOUS,
-                serviceItem(Material.SPECTRAL_ARROW, apply(player, Lang.MUSIC_CENTER_CONTROL_PREVIOUS_NAME),
+                serviceItem(Material.ARROW, apply(player, Lang.MUSIC_CENTER_CONTROL_PREVIOUS_NAME),
                         List.of(text(player, Lang.MUSIC_CENTER_CONTROL_PREVIOUS_LORE))));
+        inventory.setItem(MusicCenterMenu.CONTROL_PLAY,
+                playStopItem(player, status, discsById, position, total, logger));
         inventory.setItem(MusicCenterMenu.CONTROL_NEXT,
                 serviceItem(Material.ARROW, apply(player, Lang.MUSIC_CENTER_CONTROL_NEXT_NAME),
                         List.of(text(player, Lang.MUSIC_CENTER_CONTROL_NEXT_LORE))));
-        inventory.setItem(MusicCenterMenu.CONTROL_PLAY,
-                serviceItem(Material.LIME_DYE, apply(player, Lang.MUSIC_CENTER_CONTROL_START_NAME),
-                        List.of(text(player, Lang.MUSIC_CENTER_CONTROL_START_LORE))));
-        inventory.setItem(MusicCenterMenu.CONTROL_STOP,
-                serviceItem(Material.RED_DYE, apply(player, Lang.MUSIC_CENTER_CONTROL_STOP_NAME),
-                        List.of(text(player, Lang.MUSIC_CENTER_CONTROL_STOP_LORE))));
-        inventory.setItem(MusicCenterMenu.CONTROL_SHUFFLE,
-                serviceItem(Material.FIREWORK_STAR,
-                        apply(player, Lang.MUSIC_CENTER_CONTROL_SHUFFLE_NAME, "%state%",
-                                apply(player, status.shuffle()
-                                        ? Lang.MUSIC_CENTER_MODE_ENABLED : Lang.MUSIC_CENTER_MODE_DISABLED)),
-                        List.of(text(player, Lang.MUSIC_CENTER_CONTROL_SHUFFLE_LORE))));
-        inventory.setItem(MusicCenterMenu.CONTROL_REPEAT,
-                serviceItem(Material.REPEATER,
-                        apply(player, Lang.MUSIC_CENTER_CONTROL_REPEAT_NAME, "%state%",
-                                repeatText(player, status.repeatMode())),
-                        List.of(text(player, Lang.MUSIC_CENTER_CONTROL_REPEAT_LORE))));
-        for (int fillerSlot = MusicCenterMenu.CONTROL_FILLER_START;
-             fillerSlot < MusicCenterMenu.CONTROL_FILLER_END; fillerSlot++) {
-            inventory.setItem(fillerSlot,
-                    serviceItem(Material.GRAY_STAINED_GLASS_PANE, apply(player, Lang.MUSIC_CENTER_FILLER_NAME),
-                            List.of()));
-        }
+        inventory.setItem(MusicCenterMenu.CONTROL_REPEAT, repeatItem(player, status));
     }
 
-    private void validateSelection(MusicCenterMenu menu, Player player, Map<UUID, DiscRecord> discsById) {
+    private static void validateSelection(MusicCenterMenu menu, Player player, Map<UUID, DiscRecord> discsById) {
         MusicCenterMenu.Selection selection = menu.selection();
         if (selection == null) {
             return;
@@ -701,7 +678,7 @@ public final class MusicCenterMenuManager {
         }
     }
 
-    private boolean matchesPlayerSelection(Player player, MusicCenterMenu.PlayerSelection selection) {
+    private static boolean matchesPlayerSelection(Player player, MusicCenterMenu.PlayerSelection selection) {
         if (selection.slot() < 0 || selection.slot() >= PLAYER_STORAGE_SLOTS) {
             return false;
         }
@@ -721,8 +698,8 @@ public final class MusicCenterMenuManager {
         return Objects.equals(rendered, expectedDiscId);
     }
 
-    private ItemStack renderDisc(Player player, DiscRecord disc, UUID currentDiscId,
-                                 MusicCenterMenu.Selection selection) {
+    private static ItemStack renderDisc(Player player, DiscRecord disc, boolean playing, UUID currentDiscId,
+                                         MusicCenterMenu.Selection selection, Logger logger) {
         ItemStack copy;
         try {
             ItemStack stored = MusicCenterItemCodec.deserialize(disc.itemData());
@@ -747,7 +724,8 @@ public final class MusicCenterMenuManager {
         if (meta.lore() != null) {
             lore.addAll(meta.lore());
         }
-        if (disc.id().equals(currentDiscId)) {
+        boolean currentPlaying = playing && disc.id().equals(currentDiscId);
+        if (currentPlaying) {
             lore.add(text(player, Lang.MUSIC_CENTER_ITEM_CURRENT_MARK));
         }
         if (selection instanceof MusicCenterMenu.LibrarySelection librarySelection
@@ -755,89 +733,84 @@ public final class MusicCenterMenuManager {
                 && librarySelection.discId().equals(disc.id())) {
             lore.add(text(player, Lang.MUSIC_CENTER_ITEM_SOURCE_MARK));
         }
+        lore.add(text(player, Lang.MUSIC_CENTER_HINT_LEFT_CLICK));
+        lore.add(text(player, Lang.MUSIC_CENTER_HINT_RIGHT_CLICK));
+        lore.add(text(player, Lang.MUSIC_CENTER_HINT_SHIFT_CLICK));
         meta.lore(lore);
+        if (currentPlaying) {
+            meta.setEnchantmentGlintOverride(true);
+        }
         copy.setItemMeta(meta);
         return copy;
     }
 
-    private ItemStack infoTrackItem(Player player, CenterPlaybackStatus status, UUID currentId,
-                                    Map<UUID, DiscRecord> discsById, int position, int total) {
-        List<Component> lore = new ArrayList<>();
-        DiscRecord disc = currentId == null ? null : discsById.get(currentId);
-        if (disc != null) {
-            String title = status.currentTitle();
-            if (title == null || title.isBlank()) {
-                title = discTitle(player, disc);
-            }
-            lore.add(text(player, Lang.MUSIC_CENTER_INFO_TRACK_TITLE, "%title%", title));
-            lore.add(text(player, Lang.MUSIC_CENTER_INFO_TRACK_META,
-                    "%slot%", Integer.toString(disc.slot()),
-                    "%position%", Integer.toString(position),
-                    "%total%", Integer.toString(total)));
-        } else {
-            lore.add(text(player, Lang.MUSIC_CENTER_TRACK_NONE));
-        }
-        return serviceItem(Material.PAPER, apply(player, Lang.MUSIC_CENTER_INFO_TRACK_NAME), lore);
-    }
-
-    private ItemStack infoStateItem(Player player, CenterPlaybackStatus status) {
-        String state = apply(player, status.playing()
-                ? Lang.MUSIC_CENTER_STATE_PLAYING : Lang.MUSIC_CENTER_STATE_STOPPED);
-        return serviceItem(Material.BELL, apply(player, Lang.MUSIC_CENTER_INFO_STATE_NAME),
-                List.of(component(state)));
-    }
-
-    private ItemStack infoQueueItem(Player player, int position, int total) {
-        Component lore = text(player, Lang.MUSIC_CENTER_INFO_QUEUE_LORE,
-                "%position%", Integer.toString(position), "%total%", Integer.toString(total));
-        return serviceItem(Material.BOOK, apply(player, Lang.MUSIC_CENTER_INFO_QUEUE_NAME),
-                List.of(lore));
-    }
-
-    private ItemStack infoShuffleItem(Player player, CenterPlaybackStatus status) {
+    private static ItemStack shuffleItem(Player player, CenterPlaybackStatus status) {
         String state = apply(player, status.shuffle()
                 ? Lang.MUSIC_CENTER_MODE_ENABLED : Lang.MUSIC_CENTER_MODE_DISABLED);
-        return serviceItem(Material.AMETHYST_SHARD, apply(player, Lang.MUSIC_CENTER_INFO_SHUFFLE_NAME),
-                List.of(component(state)));
-    }
-
-    private ItemStack infoRepeatItem(Player player, CenterPlaybackStatus status) {
-        return serviceItem(Material.CLOCK, apply(player, Lang.MUSIC_CENTER_INFO_REPEAT_NAME),
-                List.of(component(repeatText(player, status.repeatMode()))));
-    }
-
-    private ItemStack infoCenterItem(Player player, CenterPosition position) {
-        World world = plugin.getServer().getWorld(position.worldId());
-        String worldName = world == null ? "?" : world.getName();
-        Component lore = text(player, Lang.MUSIC_CENTER_INFO_CENTER_LORE,
-                "%world%", worldName,
-                "%x%", Integer.toString(position.x()),
-                "%y%", Integer.toString(position.y()),
-                "%z%", Integer.toString(position.z()));
-        return serviceItem(Material.COMPASS, apply(player, Lang.MUSIC_CENTER_INFO_CENTER_NAME),
-                List.of(lore));
-    }
-
-    private ItemStack hintMoveItem(Player player, MusicCenterMenu.Selection selection,
-                                   Map<UUID, DiscRecord> discsById) {
-        List<Component> lore = new ArrayList<>();
-        lore.add(text(player, Lang.MUSIC_CENTER_HINT_MOVE_LORE));
-        if (selection instanceof MusicCenterMenu.LibrarySelection librarySelection) {
-            DiscRecord disc = discsById.get(librarySelection.discId());
-            String title = disc == null ? apply(player, Lang.MUSIC_CENTER_UNKNOWN_TRACK)
-                    : discTitle(player, disc);
-            lore.add(text(player, Lang.MUSIC_CENTER_HINT_MOVE_SELECTED_LIBRARY,
-                    "%slot%", Integer.toString(librarySelection.slot()), "%title%", title));
-        } else if (selection instanceof MusicCenterMenu.PlayerSelection playerSelection) {
-            lore.add(text(player, Lang.MUSIC_CENTER_HINT_MOVE_SELECTED_PLAYER,
-                    "%slot%", Integer.toString(playerSelection.slot())));
-        } else {
-            lore.add(text(player, Lang.MUSIC_CENTER_HINT_MOVE_NONE));
+        ItemStack item = serviceItem(Material.SPECTRAL_ARROW,
+                apply(player, Lang.MUSIC_CENTER_CONTROL_SHUFFLE_NAME, "%state%", state),
+                List.of(text(player, Lang.MUSIC_CENTER_CONTROL_SHUFFLE_LORE)));
+        if (status.shuffle()) {
+            applyGlint(item);
         }
-        return serviceItem(Material.PAPER, apply(player, Lang.MUSIC_CENTER_HINT_MOVE_NAME), lore);
+        return item;
     }
 
-    private String discTitle(Player player, DiscRecord disc) {
+    private static ItemStack playStopItem(Player player, CenterPlaybackStatus status,
+                                          Map<UUID, DiscRecord> discsById, int position, int total, Logger logger) {
+        boolean playing = status.playing();
+        List<Component> lore = new ArrayList<>();
+        UUID currentId = status.currentDiscId();
+        if (currentId != null) {
+            String title = status.currentTitle();
+            if (title == null || title.isBlank()) {
+                DiscRecord disc = discsById.get(currentId);
+                title = disc == null ? apply(player, Lang.MUSIC_CENTER_UNKNOWN_TRACK)
+                        : discTitle(player, disc, logger);
+            }
+            lore.add(text(player, Lang.MUSIC_CENTER_CONTROL_TRACK_TITLE, "%title%", title));
+            if (position > 0 && total > 0) {
+                lore.add(text(player, Lang.MUSIC_CENTER_CONTROL_TRACK_NUMBER,
+                        "%position%", Integer.toString(position),
+                        "%total%", Integer.toString(total)));
+            }
+        }
+        lore.add(text(player, playing
+                ? Lang.MUSIC_CENTER_CONTROL_STOP_LORE : Lang.MUSIC_CENTER_CONTROL_START_LORE));
+        lore.add(text(player, Lang.MUSIC_CENTER_CONTROL_ADD_HINT));
+        return serviceItem(playing ? Material.RED_DYE : Material.LIME_DYE,
+                apply(player, playing
+                        ? Lang.MUSIC_CENTER_CONTROL_STOP_NAME : Lang.MUSIC_CENTER_CONTROL_START_NAME),
+                lore);
+    }
+
+    private static ItemStack repeatItem(Player player, CenterPlaybackStatus status) {
+        RepeatMode active = status.repeatMode();
+        List<Component> lore = new ArrayList<>();
+        for (RepeatMode mode : RepeatMode.values()) {
+            String modeText = apply(player, repeatModeKey(mode));
+            Lang line = mode == active
+                    ? Lang.MUSIC_CENTER_REPEAT_ACTIVE : Lang.MUSIC_CENTER_REPEAT_INACTIVE;
+            lore.add(text(player, line, "%mode%", modeText));
+        }
+        lore.add(text(player, Lang.MUSIC_CENTER_CONTROL_REPEAT_LORE));
+        ItemStack item = serviceItem(Material.COMPARATOR,
+                apply(player, Lang.MUSIC_CENTER_CONTROL_REPEAT_NAME), lore);
+        if (active != RepeatMode.OFF) {
+            applyGlint(item);
+        }
+        return item;
+    }
+
+    private static void applyGlint(ItemStack item) {
+        ItemMeta meta = item.getItemMeta();
+        if (meta != null) {
+            meta.setEnchantmentGlintOverride(true);
+            item.setItemMeta(meta);
+        }
+    }
+
+    private static String discTitle(Player player, DiscRecord disc, Logger logger) {
         try {
             ItemStack stack = MusicCenterItemCodec.deserialize(disc.itemData());
             if (stack == null || stack.getType().isAir()) {
@@ -866,15 +839,15 @@ public final class MusicCenterMenuManager {
         return apply(player, Lang.MUSIC_CENTER_UNKNOWN_TRACK);
     }
 
-    private String repeatText(Player player, RepeatMode mode) {
-        return apply(player, switch (mode) {
+    private static Lang repeatModeKey(RepeatMode mode) {
+        return switch (mode) {
             case OFF -> Lang.MUSIC_CENTER_REPEAT_OFF;
             case QUEUE -> Lang.MUSIC_CENTER_REPEAT_QUEUE;
             case ONE -> Lang.MUSIC_CENTER_REPEAT_ONE;
-        });
+        };
     }
 
-    private ItemStack serviceItem(Material material, String name, List<Component> lore) {
+    private static ItemStack serviceItem(Material material, String name, List<Component> lore) {
         ItemStack item = new ItemStack(material);
         ItemMeta meta = item.getItemMeta();
         if (meta != null) {
